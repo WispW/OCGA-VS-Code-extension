@@ -4,6 +4,7 @@ import { convertToolsToOpenAI } from './tools';
 import type {
   ChatCompletionRequestBody,
   ChatToolLike,
+  MessageReasoningLookup,
   ReasoningLookup,
   RequestMessageLike,
 } from './types';
@@ -16,11 +17,22 @@ export interface BuildChatRequestParams {
   /** Effort selected in Copilot model configuration, or the model's default. */
   readonly reasoningEffort?: string | undefined;
   readonly lookupReasoning?: ReasoningLookup;
+  readonly lookupMessageReasoning?: MessageReasoningLookup;
 }
 
 export function buildChatCompletionRequest(params: BuildChatRequestParams): ChatCompletionRequestBody {
-  const messages = convertMessagesToOpenAI(params.messages, params.lookupReasoning);
   const tools = convertToolsToOpenAI(params.tools);
+  const effort = normalizeEffortLevel(params.reasoningEffort);
+
+  // DeepSeek's official API requires `reasoning_content` on every assistant
+  // history message when a thinking-mode request carries tool definitions.
+  const thinkingActive = effort !== undefined && effort !== 'none';
+  const includeAssistantReasoning = tools.length > 0 && thinkingActive;
+  const messages = convertMessagesToOpenAI(params.messages, {
+    lookupReasoning: params.lookupReasoning,
+    lookupMessageReasoning: includeAssistantReasoning ? params.lookupMessageReasoning : undefined,
+    includeAssistantReasoning,
+  });
 
   const base: ChatCompletionRequestBody = {
     model: params.modelId,
@@ -37,7 +49,6 @@ export function buildChatCompletionRequest(params: BuildChatRequestParams): Chat
         }
       : base;
 
-  const effort = normalizeEffortLevel(params.reasoningEffort);
   if (!effort) {
     return withTools;
   }

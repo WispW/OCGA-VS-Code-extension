@@ -382,7 +382,7 @@ test('extension integrates manage commands, model catalog and chat streaming', a
   };
 
   const capturedRequests: CapturedChatRequest[] = [];
-  let responseKind: 'tool' | 'final' | 'simple' = 'tool';
+  let responseKind: 'tool' | 'final' | 'simple' | 'plainReasoning' = 'tool';
 
   const server = createServer((request, response) => {
     void (async () => {
@@ -444,6 +444,9 @@ test('extension integrates manage commands, model catalog and chat streaming', a
           send({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] });
         } else if (responseKind === 'final') {
           send({ choices: [{ delta: { content: 'final answer' }, finish_reason: 'stop' }] });
+        } else if (responseKind === 'plainReasoning') {
+          send({ choices: [{ delta: { reasoning_content: 'plain thinking' } }] });
+          send({ choices: [{ delta: { content: 'plain final answer' }, finish_reason: 'stop' }] });
         } else {
           send({ choices: [{ delta: { content: 'simple answer' }, finish_reason: 'stop' }] });
         }
@@ -714,6 +717,52 @@ test('extension integrates manage commands, model catalog and chat streaming', a
           reasoning_content: 'step by step',
         },
         { role: 'tool', tool_call_id: 'call_1', content: 'file content' },
+      ]);
+    });
+
+    await t.test('plain assistant reasoning is replayed and missing reasoning is backfilled for tools', async () => {
+      const model = (await provider.provideLanguageModelChatInformation({ silent: true }, createToken()))[0];
+      const tool = {
+        name: 'read_file',
+        description: 'Read a file',
+        inputSchema: { type: 'object', properties: { path: { type: 'string' } } },
+      };
+
+      responseKind = 'plainReasoning';
+      const firstProgress = createProgress();
+      await provider.provideLanguageModelChatResponse(
+        model,
+        [{ role: 1, content: [{ value: 'plain question' }] }],
+        { toolMode: 1 },
+        firstProgress,
+        createToken(),
+      );
+      assert.equal(firstProgress.parts.length, 1);
+      assert.equal((firstProgress.parts[0] as MockTextPart).value, 'plain final answer');
+
+      // Next request carries tools and the plain assistant history (no tool_calls).
+      responseKind = 'simple';
+      const secondProgress = createProgress();
+      await provider.provideLanguageModelChatResponse(
+        model,
+        [
+          { role: 1, content: [{ value: 'plain question' }] },
+          { role: 2, content: [{ value: 'plain final answer' }] },
+          { role: 2, content: [{ value: 'history without cached reasoning' }] },
+          { role: 1, content: [{ value: 'follow up' }] },
+        ],
+        { tools: [tool], toolMode: 1 },
+        secondProgress,
+        createToken(),
+      );
+      assert.equal(secondProgress.parts.length, 1);
+
+      const request = capturedRequests[capturedRequests.length - 1];
+      assert.deepEqual(request.body.messages, [
+        { role: 'user', content: 'plain question' },
+        { role: 'assistant', content: 'plain final answer', reasoning_content: 'plain thinking' },
+        { role: 'assistant', content: 'history without cached reasoning', reasoning_content: '' },
+        { role: 'user', content: 'follow up' },
       ]);
     });
 

@@ -1,11 +1,11 @@
 import type {
+  ConvertMessagesOptions,
   OpenAIAssistantMessage,
   OpenAIContentPart,
   OpenAIMessage,
   OpenAISystemMessage,
   OpenAIToolCall,
   OpenAIToolMessage,
-  ReasoningLookup,
   RequestMessageLike,
 } from './types';
 
@@ -234,7 +234,10 @@ function convertUserMessage(message: RequestMessageLike): OpenAIMessage[] {
   return converted;
 }
 
-function convertAssistantMessage(message: RequestMessageLike, lookupReasoning?: ReasoningLookup): OpenAIAssistantMessage {
+function convertAssistantMessage(
+  message: RequestMessageLike,
+  options: ConvertMessagesOptions,
+): OpenAIAssistantMessage {
   const textChunks: string[] = [];
   const toolCalls: OpenAIToolCall[] = [];
   let reasoningContent: string | undefined;
@@ -266,25 +269,37 @@ function convertAssistantMessage(message: RequestMessageLike, lookupReasoning?: 
         },
       };
       toolCalls.push(convertedCall);
-      if (!reasoningContent && lookupReasoning) {
-        reasoningContent = lookupReasoning(id);
+      if (reasoningContent === undefined && options.lookupReasoning) {
+        reasoningContent = options.lookupReasoning(id);
       }
     }
   }
 
   const text = textChunks.join('');
+  if (reasoningContent === undefined && text.length > 0 && options.lookupMessageReasoning) {
+    reasoningContent = options.lookupMessageReasoning(text);
+  }
+
+  const includeAssistantReasoning = options.includeAssistantReasoning === true;
+  const reasoningFields =
+    includeAssistantReasoning
+      ? { reasoning_content: reasoningContent ?? '' }
+      : reasoningContent !== undefined && toolCalls.length > 0
+        ? { reasoning_content: reasoningContent }
+        : {};
+
   const assistantMessage: OpenAIAssistantMessage = {
     role: 'assistant',
     content: text,
     ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
-    ...(reasoningContent && toolCalls.length > 0 ? { reasoning_content: reasoningContent } : {}),
+    ...reasoningFields,
   };
   return assistantMessage;
 }
 
 export function convertMessagesToOpenAI(
   messages: readonly RequestMessageLike[],
-  lookupReasoning?: ReasoningLookup,
+  options: ConvertMessagesOptions = {},
 ): OpenAIMessage[] {
   const converted: OpenAIMessage[] = [];
   for (const message of messages) {
@@ -292,7 +307,7 @@ export function convertMessagesToOpenAI(
     if (role === ROLE_SYSTEM) {
       converted.push(convertSystemMessage(message));
     } else if (role === ROLE_ASSISTANT) {
-      converted.push(convertAssistantMessage(message, lookupReasoning));
+      converted.push(convertAssistantMessage(message, options));
     } else {
       converted.push(...convertUserMessage(message));
     }

@@ -17,7 +17,7 @@ import {
 } from './models';
 import type { OcgaClient } from './ocga/client';
 import { OcgaCancelledError } from './ocga/errors';
-import { ReasoningCache } from './reasoning';
+import { assistantMessageReasoningKey, ReasoningCache } from './reasoning';
 import { estimateMessageTokens, estimateTextTokens } from './token-count';
 
 const PROVIDER_VENDOR = 'ocga';
@@ -100,18 +100,21 @@ export class OcgaChatModelProvider
       toolMode: options.toolMode === vscode.LanguageModelChatToolMode.Required ? 'required' : 'auto',
       reasoningEffort,
       lookupReasoning: (callId) => this.reasoningCache.get(callId),
+      lookupMessageReasoning: (text) => this.reasoningCache.get(assistantMessageReasoningKey(text)),
     });
 
     const abortController = new AbortController();
     const cancelListener = token.onCancellationRequested(() => abortController.abort());
 
     try {
+      let responseText = '';
       const result = await this.client.streamChat({
         baseUrl,
         apiKey,
         body,
         signal: abortController.signal,
         onText: (text) => {
+          responseText += text;
           if (!token.isCancellationRequested) {
             progress.report(new vscode.LanguageModelTextPart(text));
           }
@@ -120,6 +123,14 @@ export class OcgaChatModelProvider
 
       if (token.isCancellationRequested) {
         throw new vscode.CancellationError();
+      }
+
+      if (result.reasoningContent) {
+        const reasoningKeys = result.toolCalls.map((toolCall) => toolCall.id);
+        if (responseText.length > 0) {
+          reasoningKeys.push(assistantMessageReasoningKey(responseText));
+        }
+        this.reasoningCache.remember(reasoningKeys, result.reasoningContent);
       }
 
       if (result.toolCalls.length > 0) {
@@ -133,13 +144,6 @@ export class OcgaChatModelProvider
             input: parseToolCallArguments(toolCall.arguments),
           };
         });
-
-        if (result.reasoningContent) {
-          this.reasoningCache.remember(
-            preparedToolCalls.map((toolCall) => toolCall.id),
-            result.reasoningContent,
-          );
-        }
 
         for (const toolCall of preparedToolCalls) {
           progress.report(new vscode.LanguageModelToolCallPart(toolCall.id, toolCall.name, toolCall.input));
