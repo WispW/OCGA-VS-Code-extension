@@ -5,7 +5,7 @@
   "version": "2026.12.17",
   "publisher": "WispW",
   "private": true,
-  "license": "MIT",
+  "license": "Apache-2.0",
   "repository": {
     "type": "git",
     "url": "https://github.com/WispW/OCGA-VS-Code-extension.git"
