@@ -55,7 +55,7 @@ test('converts assistant tool calls and tool results', () => {
         ],
       },
     ],
-    (callId) => (callId === 'call_1' ? 'reasoning trace' : undefined),
+    { lookupReasoning: (callId) => (callId === 'call_1' ? 'reasoning trace' : undefined) },
   );
 
   assert.deepEqual(converted, [
@@ -76,12 +76,109 @@ test('converts assistant tool calls and tool results', () => {
   ]);
 });
 
-test('does not attach reasoning to plain assistant messages', () => {
+test('does not attach reasoning to plain assistant messages by default', () => {
   const converted = convertMessagesToOpenAI(
     [{ role: 2, content: [{ value: 'final answer' }] }],
-    () => 'should not be used',
+    { lookupReasoning: () => 'should not be used' },
   );
   assert.deepEqual(converted, [{ role: 'assistant', content: 'final answer' }]);
+});
+
+test('attaches cached reasoning to plain assistant messages when requested', () => {
+  const converted = convertMessagesToOpenAI(
+    [{ role: 2, content: [{ value: 'final answer' }] }],
+    {
+      lookupMessageReasoning: (text) => (text === 'final answer' ? 'plain reasoning' : undefined),
+      includeAssistantReasoning: true,
+    },
+  );
+  assert.deepEqual(converted, [{ role: 'assistant', content: 'final answer', reasoning_content: 'plain reasoning' }]);
+});
+
+test('ensures every assistant message has reasoning_content for tool requests in thinking mode', () => {
+  const body = buildChatCompletionRequest({
+    modelId: 'deepseek-v4.1-flash',
+    messages: [
+      { role: 1, content: [{ value: 'first' }] },
+      { role: 2, content: [{ value: 'plain answer' }] },
+      { role: 1, content: [{ value: 'next' }] },
+      {
+        role: 2,
+        content: [
+          { value: 'calling' },
+          { callId: 'call_1', name: 'read_file', input: { path: 'a.txt' } },
+        ],
+      },
+      { role: 1, content: [{ callId: 'call_1', content: [{ value: 'file' }] }] },
+    ],
+    tools: [{ name: 'read_file', description: 'Read a file' }],
+    toolMode: 'auto',
+    reasoningEffort: 'high',
+    lookupReasoning: (callId) => (callId === 'call_1' ? 'tool reasoning' : undefined),
+    lookupMessageReasoning: (text) => (text === 'plain answer' ? 'plain reasoning' : undefined),
+  });
+
+  assert.deepEqual(body.messages, [
+    { role: 'user', content: 'first' },
+    { role: 'assistant', content: 'plain answer', reasoning_content: 'plain reasoning' },
+    { role: 'user', content: 'next' },
+    {
+      role: 'assistant',
+      content: 'calling',
+      tool_calls: [
+        {
+          id: 'call_1',
+          type: 'function',
+          function: { name: 'read_file', arguments: '{"path":"a.txt"}' },
+        },
+      ],
+      reasoning_content: 'tool reasoning',
+    },
+    { role: 'tool', tool_call_id: 'call_1', content: 'file' },
+  ]);
+
+  const fallbackBody = buildChatCompletionRequest({
+    modelId: 'deepseek-v4.1-flash',
+    messages: [
+      { role: 2, content: [{ value: 'unknown history' }] },
+      { role: 1, content: [{ value: 'go on' }] },
+    ],
+    tools: [{ name: 'tool', description: 'desc' }],
+    toolMode: 'auto',
+    reasoningEffort: 'max',
+  });
+  assert.deepEqual(fallbackBody.messages, [
+    { role: 'assistant', content: 'unknown history', reasoning_content: '' },
+    { role: 'user', content: 'go on' },
+  ]);
+});
+
+test('omits assistant reasoning_content when thinking is disabled or tools are absent', () => {
+  const disabledBody = buildChatCompletionRequest({
+    modelId: 'deepseek-v4.1-flash',
+    messages: [
+      { role: 2, content: [{ value: 'history' }] },
+      { role: 1, content: [{ value: 'go on' }] },
+    ],
+    tools: [{ name: 'tool', description: 'desc' }],
+    toolMode: 'auto',
+    reasoningEffort: 'none',
+    lookupMessageReasoning: () => 'should not be sent',
+  });
+  assert.equal(disabledBody.thinking?.type, 'disabled');
+  assert.deepEqual(disabledBody.messages[0], { role: 'assistant', content: 'history' });
+
+  const noToolsBody = buildChatCompletionRequest({
+    modelId: 'deepseek-v4.1-flash',
+    messages: [
+      { role: 2, content: [{ value: 'history' }] },
+      { role: 1, content: [{ value: 'go on' }] },
+    ],
+    toolMode: 'auto',
+    reasoningEffort: 'high',
+    lookupMessageReasoning: () => 'should not be sent',
+  });
+  assert.deepEqual(noToolsBody.messages[0], { role: 'assistant', content: 'history' });
 });
 
 test('parses tool arguments and converts tool definitions', () => {

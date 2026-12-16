@@ -2,6 +2,12 @@
 
 版本号按发布日期命名（`YYYY.M.D`）；`-testN` 后缀是同一版本的测试包，不单独记录。
 
+## [2026.12.18]
+
+### 修复
+
+- 修复紧急模式（DeepSeek 官方上游）下带工具定义的多轮会话返回 400 `reasoning_content` 错误：纯文本 assistant 响应也会缓存 `reasoning_content`；开启思考且请求携带 `tools` 时，为所有历史 assistant 消息补齐 `reasoning_content`（无缓存时回填空字符串）。
+
 ## [2026.12.17]
 
 ### 新增

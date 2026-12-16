@@ -78,3 +78,17 @@ export interface ChatToolLike {
 }
 
 export type ReasoningLookup = (callId: string) => string | undefined;
+
+export type MessageReasoningLookup = (text: string) => string | undefined;
+
+export interface ConvertMessagesOptions {
+  readonly lookupReasoning?: ReasoningLookup;
+  readonly lookupMessageReasoning?: MessageReasoningLookup;
+  /**
+   * When true (tools present and thinking active), every assistant message
+   * gets a `reasoning_content` field, falling back to an empty string when the
+   * original reasoning is unknown. DeepSeek's official API rejects tool-calling
+   * requests in thinking mode if assistant history omits it.
+   */
+  readonly includeAssistantReasoning?: boolean;
+}
