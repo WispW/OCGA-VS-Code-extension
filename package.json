@@ -1,0 +1,79 @@
+{
+  "name": "ocga",
+  "displayName": "OCGA",
+  "description": "Connect VS Code chat to your own OCGA deployment with a BYOK API key.",
+  "version": "2026.12.17",
+  "publisher": "WispW",
+  "private": true,
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/WispW/OCGA-VS-Code-extension.git"
+  },
+  "bugs": {
+    "url": "https://github.com/WispW/OCGA-VS-Code-extension/issues"
+  },
+  "homepage": "https://github.com/WispW/OCGA-VS-Code-extension#readme",
+  "engines": {
+    "vscode": "^1.150.0"
+  },
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "categories": [
+    "AI",
+    "Chat"
+  ],
+  "icon": "resources/icon.png",
+  "main": "./dist/extension.js",
+  "contributes": {
+    "languageModelChatProviders": [
+      {
+        "vendor": "ocga",
+        "displayName": "OCGA",
+        "managementCommand": "ocga.manage"
+      }
+    ],
+    "commands": [
+      {
+        "command": "ocga.manage",
+        "title": "打开配置面板",
+        "category": "OCGA"
+      },
+      {
+        "command": "ocga.updateModels",
+        "title": "更新模型列表",
+        "category": "OCGA"
+      }
+    ],
+    "configuration": {
+      "title": "OCGA",
+      "properties": {
+        "ocga.baseUrl": {
+          "type": "string",
+          "default": "",
+          "scope": "application",
+          "order": 1,
+          "markdownDescription": "OCGA 服务地址（例如 `http://127.0.0.1:8787` 或 `https://ocga.example.com`）。默认留空，仅支持用户级设置。修改后请手动执行“OCGA: 更新模型列表”同步模型。模型思考强度请在 Copilot 的模型配置中按模型调整。"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "node esbuild.mjs",
+    "watch": "node esbuild.mjs --watch",
+    "typecheck": "tsc --noEmit",
+    "test": "npm run compile && node --import tsx --test test/*.test.ts",
+    "vsix": "mkdir -p vsix && vsce package --no-dependencies --out vsix/${npm_package_name}-${npm_package_version}.vsix",
+    "vscode:prepublish": "npm run typecheck && npm run compile",
+    "package": "vsce package"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "@types/vscode": "^1.150.0",
+    "@vscode/vsce": "^4.1.1",
+    "esbuild": "^0.28.2",
+    "tsx": "^4.23.16",
+    "typescript": "^7.0.2"
+  }
+}
