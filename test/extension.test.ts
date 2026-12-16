@@ -560,6 +560,13 @@ test('extension integrates manage commands, model catalog and chat streaming', a
       assert.equal(testNotice.level, 'success');
       assert.match(testNotice.message, /连接成功（OCGA 9\.9\.9）：返回 1 个模型/);
 
+      // Testing/updating with an empty base URL input must not clear the saved base URL.
+      await panel.send({ type: 'test', form: { baseUrl: '', apiKey: '' } });
+      assert.equal(settings.get('baseUrl'), baseUrl);
+      const emptyBaseTestNotice = panel.postedMessages.filter((message: any) => message.type === 'notice').at(-1);
+      assert.equal(emptyBaseTestNotice.level, 'success');
+      assert.match(emptyBaseTestNotice.message, /连接成功/);
+
       const defaults = await provider.provideLanguageModelChatInformation({ silent: true }, createToken());
       assert.equal(defaults.length, 2);
       assert.equal(defaults[0].id, 'deepseek-v4.1-flash@ocga');
@@ -575,6 +582,14 @@ test('extension integrates manage commands, model catalog and chat streaming', a
       assert.deepEqual(Object.keys(defaultSchema.properties), ['reasoningEffort']);
       assert.deepEqual(defaultSchema.properties.reasoningEffort.enum, ['none', 'low', 'high', 'max']);
       assert.equal(defaultSchema.properties.reasoningEffort.default, 'high');
+
+      await panel.send({ type: 'updateModels', form: { baseUrl: '', apiKey: '' } });
+      assert.equal(settings.get('baseUrl'), baseUrl);
+      const emptyBaseUpdateNotice = panel.postedMessages
+        .filter((message: any) => message.type === 'notice')
+        .at(-1);
+      assert.equal(emptyBaseUpdateNotice.level, 'success');
+      assert.match(emptyBaseUpdateNotice.message, /模型列表已更新/);
     });
 
     await t.test('updateModels command and panel action manually sync and cache /v1/models', async () => {

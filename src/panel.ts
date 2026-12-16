@@ -144,7 +144,7 @@ export class ConfigPanel implements vscode.Disposable {
   }
 
   private async handleFormAction(action: FormAction, rawForm: unknown): Promise<void> {
-    const persisted = await this.persistForm(rawForm);
+    const persisted = await this.persistForm(action, rawForm);
     if (!persisted.ok) {
       await this.sendNotice('error', persisted.message, action, false);
       return;
@@ -207,7 +207,10 @@ export class ConfigPanel implements vscode.Disposable {
     }
   }
 
-  private async persistForm(rawForm: unknown): Promise<{ readonly ok: true } | { readonly ok: false; readonly message: string }> {
+  private async persistForm(
+    action: FormAction,
+    rawForm: unknown,
+  ): Promise<{ readonly ok: true } | { readonly ok: false; readonly message: string }> {
     if (!isRecord(rawForm)) {
       return { ok: false, message: '配置表单无效。' };
     }
@@ -232,7 +235,7 @@ export class ConfigPanel implements vscode.Disposable {
         await this.config.setBaseUrl(normalizedBase);
         changed = true;
       }
-    } else if (current.rawBaseUrl) {
+    } else if (action === 'save' && current.rawBaseUrl) {
       await this.config.clearBaseUrl();
       changed = true;
     }
