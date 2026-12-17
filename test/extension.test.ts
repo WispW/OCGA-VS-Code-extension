@@ -493,7 +493,7 @@ test('extension integrates manage commands, model catalog and chat streaming', a
   let quotaMode: 'limited' | 'unlimited' = 'limited';
   const limitedQuota = {
     object: 'usage',
-    key: { id: 'key_21ebbe71-66a3-4365-aa5b-8fc1509382a4', name: '伏豪+17383224328' },
+    key: { id: 'key_test_limited', name: '测试 Key（限额）' },
     daily: {
       usedTokens: 15760,
       limitTokens: 100000000,
@@ -508,7 +508,7 @@ test('extension integrates manage commands, model catalog and chat streaming', a
   };
   const unlimitedQuota = {
     object: 'usage',
-    key: { id: 'key_a8e24e79-ca3c-4404-a09d-b768dcae1199', name: '侯耀东' },
+    key: { id: 'key_test_unlimited', name: '测试 Key（无限制）' },
     daily: {
       usedTokens: 387366173,
       limitTokens: null,
@@ -695,7 +695,22 @@ test('extension integrates manage commands, model catalog and chat streaming', a
       assert.doesNotMatch(panel.webview.html, /records-card/);
       assert.doesNotMatch(panel.webview.html, /records-live/);
       assert.match(panel.webview.html, /table-layout: fixed/);
-      assert.match(panel.webview.html, /<colgroup>/);
+      const tableMatch = panel.webview.html.match(
+        /<table class="stats-table records-table">([\s\S]*?)<\/table>/,
+      );
+      assert.ok(tableMatch, 'records table should exist');
+      assert.match(
+        tableMatch[1],
+        /<colgroup>[\s\S]*?<\/colgroup>\s*<thead>[\s\S]*?<\/thead>\s*<tbody id="records-body"><\/tbody>/,
+      );
+      assert.equal((tableMatch[1].match(/<col style="width: \d+%" \/>/g) ?? []).length, 9);
+      assert.equal((tableMatch[1].match(/<th[ >]/g) ?? []).length, 9);
+      assert.match(panel.webview.html, /\.hero \{ align-items: flex-start; flex-wrap: wrap; \}/);
+      assert.match(
+        panel.webview.html,
+        /\.hero-actions \{ margin-left: 0; width: 100%; justify-content: flex-start; \}/,
+      );
+      assert.doesNotMatch(panel.webview.html, /flex-wn/);
       assert.match(panel.webview.html, /\.stats-table \.num \{ text-align: center;/);
       assert.match(
         panel.webview.html,

@@ -8,6 +8,7 @@ import {
   parseUsageQuota,
   UsageStore,
   type CompleteRequestResult,
+  type RefreshScope,
   type StartRequestOptions,
   type TodayUsage,
   type UsageDayHistory,
@@ -71,6 +72,7 @@ export class UsageService implements UsageRecorder, vscode.Disposable {
   private liveTimer?: ReturnType<typeof setTimeout>;
   private lastLiveFireAt = 0;
   private externalSyncTimer?: ReturnType<typeof setTimeout>;
+  private pendingSyncScope?: RefreshScope;
   private readonly timer: ReturnType<typeof setInterval>;
   private readonly externalTimer: ReturnType<typeof setInterval>;
   private disposed = false;
@@ -89,11 +91,13 @@ export class UsageService implements UsageRecorder, vscode.Disposable {
     }, QUOTA_POLL_INTERVAL_MS);
     (this.timer as { unref?: () => void }).unref?.();
     this.externalTimer = setInterval(() => {
-      this.syncExternalChanges();
+      this.syncExternalChanges('all');
     }, EXTERNAL_POLL_INTERVAL_MS);
     (this.externalTimer as { unref?: () => void }).unref?.();
-    this.watchDirectory(this.store.getDaysDirectory());
-    this.watchDirectory(this.store.getActiveDirectory());
+    // Separate watches so a streaming window's active-snapshot writes only
+    // trigger a cheap active-directory rescan, not a full days-directory scan.
+    this.watchDirectory(this.store.getDaysDirectory(), 'days');
+    this.watchDirectory(this.store.getActiveDirectory(), 'active');
   }
 
   getToday(): TodayUsage {
@@ -198,10 +202,14 @@ export class UsageService implements UsageRecorder, vscode.Disposable {
     this.emitter.dispose();
   }
 
-  private watchDirectory(directory: string): void {
+  private watchDirectory(directory: string, scope: 'days' | 'active'): void {
     try {
-      const watcher = fs.watch(directory, { persistent: false }, () => {
-        this.scheduleExternalSync();
+      const watcher = fs.watch(directory, { persistent: false }, (_event, filename) => {
+        if (scope === 'active' && this.store.isOwnActiveEvent(filename)) {
+          // Ignore our own streaming snapshot writes and temp-file renames.
+          return;
+        }
+        this.scheduleExternalSync(scope);
       });
       watcher.on('error', () => {
         try {
@@ -216,22 +224,31 @@ export class UsageService implements UsageRecorder, vscode.Disposable {
     }
   }
 
-  private scheduleExternalSync(): void {
-    if (this.disposed || this.externalSyncTimer) {
+  private scheduleExternalSync(scope: RefreshScope): void {
+    if (this.disposed) {
       return;
     }
+    if (this.externalSyncTimer) {
+      if (this.pendingSyncScope && this.pendingSyncScope !== scope) {
+        this.pendingSyncScope = 'all';
+      }
+      return;
+    }
+    this.pendingSyncScope = scope;
     this.externalSyncTimer = setTimeout(() => {
       this.externalSyncTimer = undefined;
-      this.syncExternalChanges();
+      const pending = this.pendingSyncScope ?? 'all';
+      this.pendingSyncScope = undefined;
+      this.syncExternalChanges(pending);
     }, EXTERNAL_SYNC_DEBOUNCE_MS);
     (this.externalSyncTimer as { unref?: () => void }).unref?.();
   }
 
-  private syncExternalChanges(): void {
+  private syncExternalChanges(scope: RefreshScope = 'all'): void {
     if (this.disposed) {
       return;
     }
-    if (this.store.refreshFromDisk()) {
+    if (this.store.refreshFromDisk(scope)) {
       this.emitter.fire();
     }
   }

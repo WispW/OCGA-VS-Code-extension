@@ -357,6 +357,16 @@ const ACTIVE_FLUSH_MS = 16;
 const ACTIVE_HEARTBEAT_MS = 30_000;
 const ACTIVE_STALE_MS = 120_000;
 const ACTIVE_FILE_MAX_AGE_MS = 2 * 24 * 60 * 60 * 1000;
+/**
+ * Read APIs auto-scan the shared files at most this often. Streaming updates
+ * fire every ~16ms; without a throttle each tick would trigger a full
+ * readdir/stat scan of the days and active directories on the extension host.
+ * External changes are pushed in by UsageService file watchers / polling,
+ * which call `refreshFromDisk()` directly.
+ */
+const AUTO_REFRESH_INTERVAL_MS = 500;
+
+export type RefreshScope = 'all' | 'days' | 'active';
 
 function cloneRequestRecord(record: UsageRequestRecord): UsageRequestRecord {
   return { ...record };
@@ -824,6 +834,8 @@ export class UsageStore implements UsageRecorder {
   private activeTimer?: ReturnType<typeof setTimeout>;
   private heartbeatTimer?: ReturnType<typeof setInterval>;
   private lastPruneDate?: string;
+  private lastDaysRefreshAt = 0;
+  private lastActiveRefreshAt = 0;
   private disposed = false;
 
   constructor(options: UsageStoreOptions) {
@@ -838,6 +850,9 @@ export class UsageStore implements UsageRecorder {
     this.migrateLegacy();
     this.pruneExpiredDays(true);
     this.refreshActive();
+    const nowMs = Date.now();
+    this.lastDaysRefreshAt = nowMs;
+    this.lastActiveRefreshAt = nowMs;
   }
 
   getDaysDirectory(): string {
@@ -866,21 +881,64 @@ export class UsageStore implements UsageRecorder {
     this.live.clear();
   }
 
-  /** Re-scans shared files and reports whether another window changed them. */
-  refreshFromDisk(): boolean {
+  /**
+   * Re-scans shared files and reports whether another window changed them.
+   * UsageService calls this on file watcher events and polling; tests call it
+   * directly to simulate external changes.
+   */
+  refreshFromDisk(scope: RefreshScope = 'all'): boolean {
     if (this.disposed) {
       return false;
     }
-    const daysChanged = this.refreshDays();
+    let changed = false;
+    if (scope !== 'active') {
+      changed = this.refreshDays() || changed;
+      this.pruneExpiredDays(false);
+      this.lastDaysRefreshAt = Date.now();
+    }
+    if (scope !== 'days') {
+      changed = this.refreshActive() || changed;
+      this.lastActiveRefreshAt = Date.now();
+    }
+    return changed;
+  }
+
+  /**
+   * Returns true when `filename` reported by the active-directory watcher
+   * belongs to this window's own snapshot (or its temp file), so its own
+   * high-frequency writes do not trigger rescans.
+   */
+  isOwnActiveEvent(filename: string | null | undefined): boolean {
+    if (!filename) {
+      return false;
+    }
+    return filename.startsWith(`${this.instanceId}.`);
+  }
+
+  private maybeRefreshDays(): void {
+    const nowMs = Date.now();
+    // pruneExpiredDays is cheap (once per local day) and must also run when
+    // the local date rolls over even if the scan below is throttled.
     this.pruneExpiredDays(false);
-    const activeChanged = this.refreshActive();
-    return daysChanged || activeChanged;
+    if (nowMs - this.lastDaysRefreshAt < AUTO_REFRESH_INTERVAL_MS) {
+      return;
+    }
+    this.lastDaysRefreshAt = nowMs;
+    this.refreshDays();
+  }
+
+  private maybeRefreshActive(): void {
+    const nowMs = Date.now();
+    if (nowMs - this.lastActiveRefreshAt < AUTO_REFRESH_INTERVAL_MS) {
+      return;
+    }
+    this.lastActiveRefreshAt = nowMs;
+    this.refreshActive();
   }
 
   getToday(): TodayUsage {
     const date = localDateString(this.now());
-    this.refreshDays();
-    this.pruneExpiredDays(false);
+    this.maybeRefreshDays();
     const bucket = this.days.get(date);
     return bucket ? cloneTodayUsage(bucket.summary) : emptyToday(date);
   }
@@ -903,9 +961,8 @@ export class UsageStore implements UsageRecorder {
   } {
     const nowDate = this.now();
     const todayDate = localDateString(nowDate);
-    this.refreshDays();
-    this.pruneExpiredDays(false);
-    this.refreshActive();
+    this.maybeRefreshDays();
+    this.maybeRefreshActive();
 
     const todayBucket = this.days.get(todayDate);
     const today = todayBucket ? cloneTodayUsage(todayBucket.summary) : emptyToday(todayDate);
@@ -974,10 +1031,9 @@ export class UsageStore implements UsageRecorder {
     const nowDate = this.now();
     const todayDate = localDateString(nowDate);
     const targetDate = date ?? todayDate;
-    this.refreshDays();
-    this.pruneExpiredDays(false);
+    this.maybeRefreshDays();
     if (targetDate === todayDate) {
-      this.refreshActive();
+      this.maybeRefreshActive();
     }
     return this.collectRecords(targetDate, todayDate, nowDate.getTime());
   }
@@ -985,8 +1041,7 @@ export class UsageStore implements UsageRecorder {
   /** Returns the list of dates that have usage or request records, newest first. */
   getDates(): string[] {
     const todayDate = localDateString(this.now());
-    this.refreshDays();
-    this.pruneExpiredDays(false);
+    this.maybeRefreshDays();
     const dates = new Set<string>([todayDate]);
     for (const [date, bucket] of this.days) {
       if (
@@ -1004,8 +1059,7 @@ export class UsageStore implements UsageRecorder {
   getDayHistory(date: string): UsageDayHistory {
     const nowDate = this.now();
     const todayDate = localDateString(nowDate);
-    this.refreshDays();
-    this.pruneExpiredDays(false);
+    this.maybeRefreshDays();
     if (date === todayDate) {
       const bucket = this.days.get(todayDate);
       return {
@@ -1336,6 +1390,9 @@ export class UsageStore implements UsageRecorder {
       // Ignore storage failures; the next read simply won't see the line.
     }
     this.days.delete(date);
+    // Ensure the next read re-scans the changed day file instead of serving a
+    // throttled stale cache.
+    this.lastDaysRefreshAt = 0;
   }
 
   private pruneExpiredDays(force: boolean): void {
@@ -1548,6 +1605,7 @@ export class UsageStore implements UsageRecorder {
       }
       if (lines.length > 0) {
         this.appendLinesToFile(date, lines);
+        this.days.set(date, bucket);
       }
     }
 

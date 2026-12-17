@@ -43,8 +43,8 @@ class FakeMemento {
 const limitedQuotaResponse = {
   object: 'usage',
   key: {
-    id: 'key_21ebbe71-66a3-4365-aa5b-8fc1509382a4',
-    name: '伏豪+17383224328',
+    id: 'key_test_limited',
+    name: '测试 Key（限额）',
   },
   daily: {
     usedTokens: 15760,
@@ -62,8 +62,8 @@ const limitedQuotaResponse = {
 const unlimitedQuotaResponse = {
   object: 'usage',
   key: {
-    id: 'key_a8e24e79-ca3c-4404-a09d-b768dcae1199',
-    name: '侯耀东',
+    id: 'key_test_unlimited',
+    name: '测试 Key（无限制）',
   },
   daily: {
     usedTokens: 387366173,
@@ -144,8 +144,8 @@ test('merges partial usage payloads across chunks without null overwrites', () =
 test('parses limited and unlimited /v1/usage responses', () => {
   const limited = parseUsageQuota(limitedQuotaResponse);
   assert.deepEqual(limited, {
-    keyId: 'key_21ebbe71-66a3-4365-aa5b-8fc1509382a4',
-    keyName: '伏豪+17383224328',
+    keyId: 'key_test_limited',
+    keyName: '测试 Key（限额）',
     usedTokens: 15760,
     limitTokens: 100000000,
     remainingTokens: 99984240,
@@ -159,8 +159,8 @@ test('parses limited and unlimited /v1/usage responses', () => {
 
   const unlimited = parseUsageQuota(unlimitedQuotaResponse);
   assert.deepEqual(unlimited, {
-    keyId: 'key_a8e24e79-ca3c-4404-a09d-b768dcae1199',
-    keyName: '侯耀东',
+    keyId: 'key_test_unlimited',
+    keyName: '测试 Key（无限制）',
     usedTokens: 387366173,
     limitTokens: null,
     remainingTokens: null,
@@ -616,6 +616,7 @@ test('UsageStore shares records and live requests across windows', async (t) => 
 
   // Window A starts streaming; window B sees the live request immediately.
   const liveId = windowA.startRequest('model-a', { promptTokensEstimate: 30, effort: 'max' });
+  assert.equal(windowB.refreshFromDisk(), true);
   let recordsB = windowB.getRecords();
   assert.equal(recordsB.length, 1);
   assert.equal(recordsB[0]!.id, liveId);
@@ -631,6 +632,7 @@ test('UsageStore shares records and live requests across windows', async (t) => 
   current = new Date(current.getTime() + 400);
   windowA.updateRequest(liveId, { completionTokens: 12, reasoningTokens: 3 });
   await new Promise<void>((resolve) => setTimeout(resolve, 320));
+  windowB.refreshFromDisk();
   recordsB = windowB.getRecords();
   assert.equal(recordsB[0]!.status, 'streaming');
   assert.equal(recordsB[0]!.completionTokens, 12);
@@ -650,6 +652,7 @@ test('UsageStore shares records and live requests across windows', async (t) => 
     },
     estimated: false,
   });
+  assert.equal(windowB.refreshFromDisk(), true);
   recordsB = windowB.getRecords();
   assert.equal(recordsB.length, 1);
   assert.equal(recordsB[0]!.status, 'completed');
@@ -682,6 +685,7 @@ test('UsageStore shares records and live requests across windows', async (t) => 
   const idBlive = windowB.startRequest('model-b', { promptTokensEstimate: 3 });
   assert.equal(windowB.getRecords().filter((record) => record.id === idBlive).length, 1);
   windowB.failRequest(idBlive, 'cancelled');
+  assert.equal(windowA.refreshFromDisk(), true);
   assert.equal(windowA.getRecords()[0]!.id, idBlive);
   assert.equal(windowA.getRecords()[0]!.status, 'cancelled');
 

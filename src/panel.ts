@@ -844,7 +844,8 @@ function renderConfigPanelHtml(webview: vscode.Webview): string {
     }
     @media (max-width: 560px) {
       body { padding: 18px 16px 32px; }
-      .hero { align-items: flex-start; flex-wn-left: 0; width: 100%; justify-content: flex-start; }
+      .hero { align-items: flex-start; flex-wrap: wrap; }
+      .hero-actions { margin-left: 0; width: 100%; justify-content: flex-start; }
       .pill { margin-left: 0; }
       .card-head { flex-direction: column; }
       .inline-actions { justify-content: flex-start; }
@@ -969,7 +970,8 @@ function renderConfigPanelHtml(webview: vscode.Webview): string {
                 <col style="width: 11%" />
                 <col style="width: 10%" />
                 <col style="width: 11%" />
-              </colgroup
+              </colgroup>
+              <thead>
                 <tr>
                   <th>时间</th>
                   <th>状态</th>
