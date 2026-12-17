@@ -1,0 +1,87 @@
+name: Bug 报告
+description: 报告扩展功能异常、错误或不符合预期的行为
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        提交前请先搜索是否已有同类 issue。请勿粘贴真实 API Key、令牌或内网服务地址等敏感信息。
+  - type: textarea
+    id: summary
+    attributes:
+      label: 问题描述
+      description: 一句话描述发生了什么，影响哪个功能或场景。
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: 实际行为
+      description: 实际发生了什么？可包含错误提示、日志片段（已脱敏）或截图。
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望行为
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 尽量给出最小、确定的步骤。
+      placeholder: |
+        1. ...
+        2. ...
+        3. ...
+    validations:
+      required: true
+  - type: input
+    id: extension-version
+    attributes:
+      label: 扩展版本
+      description: 可在 VS Code 扩展页或 package.json 查看，例如 2026.12.18。
+      placeholder: "2026.12.18"
+    validations:
+      required: true
+  - type: input
+    id: vscode-version
+    attributes:
+      label: VS Code 版本
+      description: 「帮助 → 关于」里的 Version，例如 1.150.0。
+      placeholder: "1.150.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: 影响范围
+      multiple: true
+      options:
+        - 模型提供商 / 模型列表
+        - 对话与流式响应
+        - 工具调用
+        - 思考强度 / reasoning
+        - 配置面板
+        - 状态栏 / 命令
+        - 认证 / SecretStorage
+        - CI / 发布
+        - 文档
+    validations:
+      required: true
+  - type: textarea
+    id: extra
+    attributes:
+      label: 补充信息（可选）
+      description: 复现频率、首次出现版本、模型与思考档位、已尝试的排查。
+  - type: checkboxes
+    id: confirm
+    attributes:
+      label: 提交确认
+      options:
+        - label: 我已搜索是否已有同类 issue
+          required: true
+        - label: 描述中不含真实 API Key、令牌或其他敏感凭据
+          required: true
