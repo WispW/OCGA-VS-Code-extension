@@ -672,7 +672,7 @@ test('extension integrates manage commands, model catalog and chat streaming', a
       assert.match(panel.webview.html, /id="today-total-label"/);
       assert.match(
         panel.webview.html,
-        /<th>时间<\/th>\s*<th>状态<\/th>\s*<th class="num">思考<\/th>\s*<th class="num">输入<\/th>\s*<th class="num">输出<\/th>\s*<th class="num">缓存率<\/th>\s*<th class="num">耗时<\/th>\s*<th class="num">首字<\/th>\s*<th class="num">速度<\/th>/,
+        /<th>时间<\/th>\s*<th>状态<\/th>\s*<th>思考等级<\/th>\s*<th class="num">输入<\/th>\s*<th class="num">输出<\/th>\s*<th class="num">缓存率<\/th>\s*<th class="num">耗时<\/th>\s*<th class="num">首字<\/th>\s*<th class="num">速度<\/th>/,
       );
       assert.match(panel.webview.html, /id="base-url"/);
       assert.match(panel.webview.html, /id="api-key"/);
@@ -692,6 +692,45 @@ test('extension integrates manage commands, model catalog and chat streaming', a
       assert.match(panel.webview.html, /下一页/);
       assert.match(panel.webview.html, /min-height: 100vh/);
       assert.match(panel.webview.html, /\.container \{ width: 100%; max-width: 1200px; margin: auto; \}/);
+      assert.doesNotMatch(panel.webview.html, /records-card/);
+      assert.doesNotMatch(panel.webview.html, /records-live/);
+      assert.match(panel.webview.html, /table-layout: fixed/);
+      assert.match(panel.webview.html, /<colgroup>/);
+      assert.match(panel.webview.html, /\.stats-table \.num \{ text-align: center;/);
+      assert.match(
+        panel.webview.html,
+        /\.records-table th, \.records-table td \{\s*text-align: center;\s*vertical-align: middle;\s*overflow: hidden;/,
+      );
+      assert.match(scriptMatch[2], /requestAnimationFrame/);
+      assert.match(scriptMatch[2], /resolveLiveTiming/);
+      assert.match(scriptMatch[2], /applyRecordToRow/);
+      assert.match(scriptMatch[2], /function effortLabel/);
+      assert.match(scriptMatch[2], /getElementById\('today-output'\)/);
+      for (const id of [
+        'today-total',
+        'today-requests',
+        'today-input',
+        'today-output',
+        'records-body',
+        'records-summary',
+        'records-pager',
+        'records-page-info',
+        'btn-records-prev',
+        'btn-records-next',
+        'day-bar',
+        'quota-key',
+        'quota-percent',
+        'quota-progress-fill',
+        'quota-details',
+        'quota-reset',
+        'quota-error',
+        'btn-refresh-quota',
+      ]) {
+        assert.ok(
+          scriptMatch[2].includes(`getElementById('${id}')`),
+          `panel script should bind element: ${id}`,
+        );
+      }
       const htmlIds = [...panel.webview.html.matchAll(/ id="([^"]+)"/g)].map((match) => match[1]);
       assert.equal(new Set(htmlIds).size, htmlIds.length, 'panel HTML ids should be unique');
       const referencedIds = [...scriptMatch[2].matchAll(/getElementById\('([^']+)'\)/g)].map(
@@ -1103,6 +1142,7 @@ test('extension integrates manage commands, model catalog and chat streaming', a
 
       const records = state.usage.records as any[];
       assert.equal(records.length, 8);
+      const efforts: string[] = [];
       for (const record of records) {
         assert.equal(record.model, 'server-model-a');
         assert.equal(record.status, 'completed');
@@ -1110,6 +1150,8 @@ test('extension integrates manage commands, model catalog and chat streaming', a
         assert.equal(record.promptTokens, 100);
         assert.equal(record.completionTokens, 20);
         assert.equal(record.cacheHitTokens, 40);
+        assert.ok(['none', 'low', 'high', 'max'].includes(record.effort));
+        efforts.push(record.effort);
         assert.equal(record.reasoningTokens, 5);
         assert.equal(record.totalTokens, 120);
         assert.equal(typeof record.startedAt, 'number');
@@ -1117,6 +1159,8 @@ test('extension integrates manage commands, model catalog and chat streaming', a
         assert.equal(typeof record.ttftMs, 'number');
         assert.equal(typeof record.durationMs, 'number');
       }
+      assert.ok(efforts.includes('high'));
+      assert.ok(efforts.includes('none'));
 
       // The stats view action switches back to settings within the same panel.
       await panel.send({ type: 'setView', view: 'settings' });

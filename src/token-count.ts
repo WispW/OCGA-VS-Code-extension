@@ -21,6 +21,36 @@ export function estimateTextTokens(text: string): number {
   return Math.max(1, cjk + Math.ceil(other / 4));
 }
 
+/**
+ * Incremental token estimator for streaming updates. Each appended chunk is
+ * scanned once so live estimates stay cheap at high refresh rates.
+ */
+export class IncrementalTokenEstimator {
+  private cjk = 0;
+  private other = 0;
+
+  add(text: string): number {
+    if (!text) {
+      return this.value();
+    }
+    for (const character of text) {
+      if (CJK_RE.test(character)) {
+        this.cjk += 1;
+      } else {
+        this.other += 1;
+      }
+    }
+    return this.value();
+  }
+
+  value(): number {
+    if (this.cjk === 0 && this.other === 0) {
+      return 0;
+    }
+    return Math.max(1, this.cjk + Math.ceil(this.other / 4));
+  }
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }

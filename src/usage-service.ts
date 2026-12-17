@@ -39,9 +39,9 @@ export interface UsageServiceOptions {
 
 const MIN_QUOTA_REFRESH_MS = 15_000;
 const QUOTA_POLL_INTERVAL_MS = 60_000;
-const LIVE_UPDATE_INTERVAL_MS = 150;
-const EXTERNAL_SYNC_DEBOUNCE_MS = 200;
-const EXTERNAL_POLL_INTERVAL_MS = 3_000;
+const LIVE_UPDATE_INTERVAL_MS = 16;
+const EXTERNAL_SYNC_DEBOUNCE_MS = 16;
+const EXTERNAL_POLL_INTERVAL_MS = 500;
 
 function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -69,6 +69,7 @@ export class UsageService implements UsageRecorder, vscode.Disposable {
   private inFlight?: Promise<void>;
   private lastQuotaAttempt = 0;
   private liveTimer?: ReturnType<typeof setTimeout>;
+  private lastLiveFireAt = 0;
   private externalSyncTimer?: ReturnType<typeof setTimeout>;
   private readonly timer: ReturnType<typeof setInterval>;
   private readonly externalTimer: ReturnType<typeof setInterval>;
@@ -109,6 +110,10 @@ export class UsageService implements UsageRecorder, vscode.Disposable {
 
   getDayHistory(date: string): UsageDayHistory {
     return this.store.getDayHistory(date);
+  }
+
+  getOverview(selectedDate?: string): ReturnType<UsageStore['getOverview']> {
+    return this.store.getOverview(selectedDate);
   }
 
   getQuotaState(): QuotaState {
@@ -232,13 +237,21 @@ export class UsageService implements UsageRecorder, vscode.Disposable {
   }
 
   private scheduleLiveChange(): void {
-    if (this.liveTimer) {
+    if (this.disposed || this.liveTimer) {
+      return;
+    }
+    const nowMs = Date.now();
+    const elapsed = nowMs - this.lastLiveFireAt;
+    if (elapsed >= LIVE_UPDATE_INTERVAL_MS) {
+      this.lastLiveFireAt = nowMs;
+      this.emitter.fire();
       return;
     }
     this.liveTimer = setTimeout(() => {
       this.liveTimer = undefined;
+      this.lastLiveFireAt = Date.now();
       this.emitter.fire();
-    }, LIVE_UPDATE_INTERVAL_MS);
+    }, LIVE_UPDATE_INTERVAL_MS - elapsed);
     (this.liveTimer as { unref?: () => void }).unref?.();
   }
 

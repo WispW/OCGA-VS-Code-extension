@@ -59,6 +59,8 @@ export class ConfigPanel implements vscode.Disposable {
   private panel?: vscode.WebviewPanel;
   private view: PanelView = 'stats';
   private selectedDate?: string;
+  private refreshPromise?: Promise<void>;
+  private refreshQueued = false;
 
   constructor(
     private readonly extensionUri: vscode.Uri,
@@ -102,16 +104,36 @@ export class ConfigPanel implements vscode.Disposable {
     void this.usage.refreshQuota();
   }
 
-  async refresh(): Promise<void> {
-    const panel = this.panel;
-    if (!panel) {
-      return;
+  refresh(): Promise<void> {
+    if (!this.panel) {
+      return Promise.resolve();
     }
-    const state = await this.buildState();
-    if (this.panel !== panel) {
-      return;
+    if (this.refreshPromise) {
+      // Coalesce high-frequency live updates into a single trailing refresh so
+      // panel state stays fresh without piling up overlapping builds.
+      this.refreshQueued = true;
+      return this.refreshPromise;
     }
-    await this.postMessage({ type: 'state', state });
+    const run = (async () => {
+      try {
+        do {
+          this.refreshQueued = false;
+          const panel = this.panel;
+          if (!panel) {
+            return;
+          }
+          const state = await this.buildState();
+          if (this.panel !== panel) {
+            return;
+          }
+          await this.postMessage({ type: 'state', state });
+        } while (this.refreshQueued && this.panel);
+      } finally {
+        this.refreshPromise = undefined;
+      }
+    })();
+    this.refreshPromise = run;
+    return run;
   }
 
   private async buildState(): Promise<ConfigPanelState> {
@@ -124,24 +146,17 @@ export class ConfigPanel implements vscode.Disposable {
       readonly models: readonly StoredModelInfo[];
     } = settings.baseUrl ? this.catalog.getSnapshot(settings.baseUrl) : { source: 'default', models: [] };
 
-    const today = this.usage.getToday();
-    const dates = this.usage.getDates();
-    const selectedDate =
-      this.selectedDate && dates.includes(this.selectedDate) ? this.selectedDate : today.date;
+    const overview = this.usage.getOverview(this.selectedDate);
+    const today = overview.today;
+    const selectedDate = overview.selectedDate;
     this.selectedDate = selectedDate;
-    const day = selectedDate === today.date ? today : this.usage.getDayHistory(selectedDate).summary;
-    const records =
-      selectedDate === today.date
-        ? this.usage.getRecords()
-        : this.usage.getRecords(selectedDate);
-    const days: UsageDaySummary[] = dates.map((date) => {
-      const summary = date === today.date ? today : this.usage.getDayHistory(date).summary;
-      return {
-        date,
-        requests: summary.requests,
-        totalTokens: summary.totalTokens,
-      };
-    });
+    const day = overview.day;
+    const records = overview.records;
+    const days: UsageDaySummary[] = overview.days.map((entry) => ({
+      date: entry.date,
+      requests: entry.requests,
+      totalTokens: entry.totalTokens,
+    }));
 
     return {
       view: this.view,
@@ -682,26 +697,35 @@ function renderConfigPanelHtml(webview: vscode.Webview): string {
     }
     .stats-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
     .stats-table th, .stats-table td {
-      padding: 9px 12px;
+      padding: 4px 12px;
       border-bottom: 1px solid var(--vscode-panel-border, rgba(128, 128, 128, 0.18));
-      text-align: left;
+      text-align: center;
+      vertical-align: middle;
       white-space: nowrap;
     }
     .stats-table th {
+      padding: 7px 12px;
       color: var(--vscode-descriptionForeground);
       font-size: 11px;
       font-weight: 600;
       letter-spacing: 0.03em;
       background: rgba(128, 128, 128, 0.05);
+      text-align: center;
+      vertical-align: middle;
     }
     .stats-table tbody tr:last-child td { border-bottom: none; }
-    .stats-table .num { text-align: right; font-variant-numeric: tabular-nums; }
+    .stats-table .num { text-align: center; font-variant-numeric: tabular-nums; }
     .stats-table td.mono {
       font-family: var(--vscode-editor-font-family, monospace);
       font-size: 12px;
     }
-    .records-table { min-width: 960px; }
-    .records-table th, .records-table td { vertical-align: top; }
+    .records-table { min-width: 960px; table-layout: fixed; }
+    .records-table th, .records-table td {
+      text-align: center;
+      vertical-align: middle;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
     .record-time {
       color: var(--vscode-descriptionForeground);
       font-variant-numeric: tabular-nums;
@@ -736,12 +760,12 @@ function renderConfigPanelHtml(webview: vscode.Webview): string {
       font-size: 12px;
       margin-right: 4px;
     }
-    .record-main { font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .record-main { font-variant-numeric: tabular-nums; white-space: nowrap; line-height: 1.3; }
     .record-detail {
-      margin-top: 2px;
+      margin-top: 1px;
       color: var(--vscode-descriptionForeground);
       font-size: 11px;
-      line-height: 1.35;
+      line-height: 1.2;
       white-space: normal;
       overflow-wrap: anywhere;
     }
@@ -749,12 +773,12 @@ function renderConfigPanelHtml(webview: vscode.Webview): string {
       display: inline-flex;
       align-items: center;
       gap: 5px;
-      padding: 1px 7px;
+      padding: 0 7px;
       border-radius: 999px;
       border: 1px solid transparent;
       font-size: 10.5px;
       font-weight: 600;
-      line-height: 1.5;
+      line-height: 1.4;
       white-space: nowrap;
     }
     .record-status.status-waiting { color: var(--vscode-editorWarning-foreground, #cca700); border-color: currentColor; }
@@ -776,26 +800,6 @@ function renderConfigPanelHtml(webview: vscode.Webview): string {
       border-color: var(--vscode-panel-border, rgba(128, 128, 128, 0.4));
     }
     .record-row-streaming { background: rgba(55, 148, 255, 0.06); }
-    .records-live {
-      display: inline-flex;
-      align-items: center;
-      gap: 5px;
-      padding: 2px 8px;
-      border-radius: 999px;
-      border: 1px solid var(--vscode-charts-blue, #3794ff);
-      color: var(--vscode-charts-blue, #3794ff);
-      font-size: 11px;
-      font-weight: 600;
-      white-space: nowrap;
-    }
-    .records-live::before {
-      content: '';
-      width: 6px;
-      height: 6px;
-      border-radius: 50%;
-      background: currentColor;
-      animation: record-pulse 1s ease-in-out infinite;
-    }
     .records-footer {
       display: flex;
       align-items: center;
@@ -821,8 +825,7 @@ function renderConfigPanelHtml(webview: vscode.Webview): string {
     }
     @media (prefers-reduced-motion: reduce) {
       .record-status.status-waiting::before,
-      .record-status.status-streaming::before,
-      .records-live::before { animation: none; }
+      .record-status.status-streaming::before { animation: none; }
     }
     .empty-card {
       max-width: 520px;
@@ -841,8 +844,7 @@ function renderConfigPanelHtml(webview: vscode.Webview): string {
     }
     @media (max-width: 560px) {
       body { padding: 18px 16px 32px; }
-      .hero { align-items: flex-start; flex-wrap: wrap; }
-      .hero-actions { margin-left: 0; width: 100%; justify-content: flex-start; }
+      .hero { align-items: flex-start; flex-wn-left: 0; width: 100%; justify-content: flex-start; }
       .pill { margin-left: 0; }
       .card-head { flex-direction: column; }
       .inline-actions { justify-content: flex-start; }
@@ -953,16 +955,25 @@ function renderConfigPanelHtml(webview: vscode.Webview): string {
               <h2>请求记录</h2>
               <p class="muted">逐条记录本机请求（流式进行中实时更新）；今日汇总仅计入成功响应，~ 表示本地估算。</p>
             </div>
-            <span id="records-live" class="records-live" hidden>实时</span>
           </div>
           <div id="day-bar" class="day-bar"></div>
           <div class="table-wrap">
             <table class="stats-table records-table">
-              <thead>
+              <colgroup>
+                <col style="width: 15%" />
+                <col style="width: 12%" />
+                <col style="width: 10%" />
+                <col style="width: 11%" />
+                <col style="width: 10%" />
+                <col style="width: 10%" />
+                <col style="width: 11%" />
+                <col style="width: 10%" />
+                <col style="width: 11%" />
+              </colgroup
                 <tr>
                   <th>时间</th>
                   <th>状态</th>
-                  <th class="num">思考</th>
+                  <th>思考等级</th>
                   <th class="num">输入</th>
                   <th class="num">输出</th>
                   <th class="num">缓存率</th>
@@ -1065,7 +1076,6 @@ function renderConfigPanelHtml(webview: vscode.Webview): string {
       const recordsPageInfo = document.getElementById('records-page-info');
       const recordsPrevBtn = document.getElementById('btn-records-prev');
       const recordsNextBtn = document.getElementById('btn-records-next');
-      const recordsLive = document.getElementById('records-live');
       const dayBar = document.getElementById('day-bar');
       const quotaKey = document.getElementById('quota-key');
       const quotaPercent = document.getElementById('quota-percent');
@@ -1097,6 +1107,14 @@ function renderConfigPanelHtml(webview: vscode.Webview): string {
       let recordsPage = 1;
       let recordsTotalPages = 1;
       const RECORDS_PAGE_SIZE = 10;
+      const recordViews = new Map();
+      let liveViews = [];
+      let liveClockHandle = 0;
+      let liveClockIsRaf = false;
+      let lastLiveFrameAt = 0;
+      let dayBarSignature = '';
+      let quotaSignature = '';
+      let modelsSignature = '';
 
       baseInput.addEventListener('input', function () { baseDirty = true; });
       form.addEventListener('submit', function (event) {
@@ -1244,6 +1262,12 @@ function renderConfigPanelHtml(webview: vscode.Webview): string {
         panelSubtitle.textContent = isSettings
           ? '连接自己的 OCGA 服务（BYOK），API Key 仅保存到安全存储'
           : '查看今日用量与账户额度';
+        if (isSettings) {
+          liveViews = [];
+          stopLiveClock();
+        } else if (liveViews.length > 0) {
+          ensureLiveClock();
+        }
       }
 
       function renderModels(state) {
@@ -1323,7 +1347,17 @@ function renderConfigPanelHtml(webview: vscode.Webview): string {
         return minutes + 'm' + Math.round(seconds % 60) + 's';
       }
 
-      function makeMetricCell(className, mainText, detailText, mainTitle) {
+      function setElementText(element, text) {
+        if (!element) return;
+        if (element.textContent !== text) element.textContent = text;
+      }
+
+      function setElementTitle(element, title) {
+        if (!element) return;
+        if (element.title !== title) element.title = title;
+      }
+
+      function createMetricCell(className, mainText, detailText, mainTitle) {
         const td = document.createElement('td');
         td.className = className;
         const main = document.createElement('div');
@@ -1331,13 +1365,262 @@ function renderConfigPanelHtml(webview: vscode.Webview): string {
         main.textContent = mainText;
         if (mainTitle) main.title = mainTitle;
         td.appendChild(main);
-        if (detailText) {
-          const detail = document.createElement('div');
-          detail.className = 'record-detail';
-          detail.textContent = detailText;
-          td.appendChild(detail);
+        const detail = document.createElement('div');
+        detail.className = 'record-detail';
+        detail.textContent = detailText || '';
+        detail.hidden = !detailText;
+        td.appendChild(detail);
+        return { td: td, main: main, detail: detail };
+      }
+
+      function createRecordRow() {
+        const row = document.createElement('tr');
+        row.className = 'record-row';
+        const time = createMetricCell('record-time', '', '', '');
+        row.appendChild(time.td);
+        const statusCell = document.createElement('td');
+        const badge = document.createElement('span');
+        badge.className = 'record-status status-completed';
+        badge.textContent = '完成';
+        statusCell.appendChild(badge);
+        row.appendChild(statusCell);
+        const effort = createMetricCell('num', '—', '', '');
+        const input = createMetricCell('num', '—', '', '');
+        const output = createMetricCell('num', '—', '', '');
+        const cacheRate = createMetricCell('num', '—', '', '');
+        const duration = createMetricCell('num', '—', '', '');
+        const firstChunk = createMetricCell('num', '—', '', '');
+        const speed = createMetricCell('num', '—', '', '');
+        row.appendChild(effort.td);
+        row.appendChild(input.td);
+        row.appendChild(output.td);
+        row.appendChild(cacheRate.td);
+        row.appendChild(duration.td);
+        row.appendChild(firstChunk.td);
+        row.appendChild(speed.td);
+        return {
+          row: row,
+          badge: badge,
+          timeMain: time.main,
+          timeDetail: time.detail,
+          effortMain: effort.main,
+          inputMain: input.main,
+          outputMain: output.main,
+          cacheMain: cacheRate.main,
+          durationMain: duration.main,
+          firstChunkMain: firstChunk.main,
+          speedMain: speed.main,
+          record: null,
+        };
+      }
+
+      function effortLabel(level) {
+        if (!level) return '';
+        const labels = {
+          none: '关闭思考',
+          minimal: '最小',
+          low: '低',
+          medium: '中',
+          high: '高',
+          xhigh: '超高',
+          max: '最高',
+        };
+        return Object.prototype.hasOwnProperty.call(labels, level) ? labels[level] : level;
+      }
+
+      function resolveLiveTiming(record, nowMs) {
+        const streaming = record.status === 'streaming';
+        const startedAt = Number(record.startedAt);
+        let ttftMs =
+          typeof record.ttftMs === 'number' && Number.isFinite(record.ttftMs)
+            ? record.ttftMs
+            : undefined;
+        let durationMs =
+          typeof record.durationMs === 'number' && Number.isFinite(record.durationMs)
+            ? record.durationMs
+            : undefined;
+        let outputSpeed =
+          typeof record.outputSpeed === 'number' && Number.isFinite(record.outputSpeed)
+            ? record.outputSpeed
+            : undefined;
+        if (streaming) {
+          const firstChunkAt =
+            typeof record.firstChunkAt === 'number' && Number.isFinite(record.firstChunkAt)
+              ? record.firstChunkAt
+              : undefined;
+          const completion = Math.max(0, Number(record.completionTokens) || 0);
+          if (firstChunkAt !== undefined) {
+            ttftMs = Math.max(0, firstChunkAt - startedAt);
+            durationMs = Math.max(0, nowMs - firstChunkAt);
+            outputSpeed =
+              durationMs > 0 && completion > 0 ? completion / (durationMs / 1000) : undefined;
+          } else {
+            durationMs = Math.max(0, nowMs - startedAt);
+            ttftMs = undefined;
+            outputSpeed = undefined;
+          }
         }
-        return td;
+        return { ttftMs: ttftMs, durationMs: durationMs, outputSpeed: outputSpeed };
+      }
+
+      function applyRecordToRow(view, record, nowMs) {
+        view.record = record;
+        const status = record.status || 'completed';
+        const estimated = Boolean(record.estimated);
+        const estimatedPrefix = estimated ? '~' : '';
+        const streaming = status === 'streaming';
+        const waiting = streaming && typeof record.firstChunkAt !== 'number';
+        const rowClass = 'record-row' + (streaming ? ' record-row-streaming' : '');
+        if (view.row.className !== rowClass) view.row.className = rowClass;
+
+        setElementText(view.timeMain, formatTime(record.startedAt));
+        setElementTitle(
+          view.timeMain,
+          typeof record.startedAt === 'number' && Number.isFinite(record.startedAt)
+            ? new Date(record.startedAt).toLocaleString('zh-CN', { hour12: false })
+            : '',
+        );
+        const modelText = record.model || '';
+        if (view.timeDetail.textContent !== modelText) view.timeDetail.textContent = modelText;
+        view.timeDetail.hidden = !modelText;
+
+        let statusLabel = '完成';
+        let statusClass = 'status-completed';
+        if (waiting) {
+          statusLabel = '等待响应';
+          statusClass = 'status-waiting';
+        } else if (streaming) {
+          statusLabel = '输出中';
+          statusClass = 'status-streaming';
+        } else if (status === 'failed') {
+          statusLabel = '失败';
+          statusClass = 'status-failed';
+        } else if (status === 'cancelled') {
+          statusLabel = '已取消';
+          statusClass = 'status-cancelled';
+        }
+        const badgeClass = 'record-status ' + statusClass;
+        if (view.badge.className !== badgeClass) view.badge.className = badgeClass;
+        setElementText(view.badge, statusLabel);
+        setElementTitle(view.badge, status === 'failed' && record.error ? String(record.error) : '');
+
+        const prompt = Number(record.promptTokens) || 0;
+        const cache = Number(record.cacheHitTokens) || 0;
+        const completion = Number(record.completionTokens) || 0;
+        const reasoning = Number(record.reasoningTokens) || 0;
+        const effort = typeof record.effort === 'string' ? record.effort.trim() : '';
+
+        const effortMain = effort ? effortLabel(effort) : '—';
+        setElementText(view.effortMain, effortMain);
+        const effortTitleParts = [];
+        if (effort) {
+          const label = effortLabel(effort);
+          effortTitleParts.push(
+            '思考等级：' + label + (label !== effort ? '（' + effort + '）' : ''),
+          );
+        }
+        if (reasoning > 0) {
+          effortTitleParts.push(
+            estimatedPrefix + reasoning.toLocaleString('en-US') + ' 思考 tokens',
+          );
+        }
+        setElementTitle(view.effortMain, effortTitleParts.join(' · '));
+
+        const inputMain = prompt > 0 ? estimatedPrefix + formatCompact(prompt) : streaming ? '…' : '—';
+        setElementText(view.inputMain, inputMain);
+        setElementTitle(
+          view.inputMain,
+          prompt > 0 ? estimatedPrefix + prompt.toLocaleString('en-US') + ' 输入 tokens' : '',
+        );
+
+        const outputMain =
+          completion > 0 ? estimatedPrefix + formatCompact(completion) : streaming ? '…' : '—';
+        setElementText(view.outputMain, outputMain);
+        setElementTitle(
+          view.outputMain,
+          completion > 0 ? estimatedPrefix + completion.toLocaleString('en-US') + ' 输出 tokens' : '',
+        );
+
+        let cacheRateText = '—';
+        const cacheRateTitle =
+          prompt > 0
+            ? '缓存命中 ' + cache.toLocaleString('en-US') + ' / 输入 ' + prompt.toLocaleString('en-US')
+            : '';
+        if (prompt > 0 && (cache > 0 || (!streaming && !estimated))) {
+          const rate = Math.min(100, Math.max(0, (cache / prompt) * 100));
+          cacheRateText = rate.toFixed(1) + '%';
+        }
+        setElementText(view.cacheMain, cacheRateText);
+        setElementTitle(view.cacheMain, cacheRateTitle);
+
+        const timing = resolveLiveTiming(record, nowMs);
+        setElementText(
+          view.durationMain,
+          typeof timing.durationMs === 'number' && Number.isFinite(timing.durationMs)
+            ? formatDuration(timing.durationMs)
+            : '—',
+        );
+
+        let firstChunkText = '—';
+        if (typeof timing.ttftMs === 'number' && Number.isFinite(timing.ttftMs)) {
+          firstChunkText = formatDuration(timing.ttftMs);
+        } else if (streaming) {
+          firstChunkText = '…';
+        }
+        setElementText(view.firstChunkMain, firstChunkText);
+
+        let speedText = '—';
+        if (
+          typeof timing.outputSpeed === 'number' &&
+          Number.isFinite(timing.outputSpeed) &&
+          timing.outputSpeed > 0
+        ) {
+          speedText = timing.outputSpeed.toFixed(1) + ' t/s';
+        } else if (streaming && !waiting) {
+          speedText = '…';
+        }
+        setElementText(view.speedMain, speedText);
+      }
+
+      function stopLiveClock() {
+        if (!liveClockHandle) return;
+        if (liveClockIsRaf && typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(liveClockHandle);
+        } else {
+          clearTimeout(liveClockHandle);
+        }
+        liveClockHandle = 0;
+        liveClockIsRaf = false;
+      }
+
+      function liveClockTick() {
+        liveClockHandle = 0;
+        liveClockIsRaf = false;
+        if (!lastState || lastState.view === 'settings') {
+          liveViews = [];
+          return;
+        }
+        let active = false;
+        const nowMs = Date.now();
+        for (let i = 0; i < liveViews.length; i += 1) {
+          const view = liveViews[i];
+          if (view.record && view.record.status === 'streaming') {
+            active = true;
+            applyRecordToRow(view, view.record, nowMs);
+          }
+        }
+        if (active) ensureLiveClock();
+      }
+
+      function ensureLiveClock() {
+        if (liveClockHandle) return;
+        if (typeof requestAnimationFrame === 'function') {
+          liveClockIsRaf = true;
+          liveClockHandle = requestAnimationFrame(liveClockTick);
+        } else {
+          liveClockIsRaf = false;
+          liveClockHandle = setTimeout(liveClockTick, 16);
+        }
       }
 
       function renderDayBar(state) {
@@ -1377,7 +1660,6 @@ function renderConfigPanelHtml(webview: vscode.Webview): string {
       }
 
       function renderRecords(state) {
-        while (recordsBody.firstChild) recordsBody.removeChild(recordsBody.firstChild);
         const usage = (state && state.usage) || {};
         const list = Array.isArray(usage.records) ? usage.records.slice() : [];
         list.sort(function (a, b) {
@@ -1386,12 +1668,14 @@ function renderConfigPanelHtml(webview: vscode.Webview): string {
         const activeCount = list.filter(function (record) {
           return record && record.status === 'streaming';
         }).length;
-        recordsLive.hidden = activeCount === 0;
-        recordsLive.textContent = activeCount > 0 ? '实时 · ' + activeCount + ' 条进行中' : '实时';
         const selectedDate = usage.selectedDate || '';
         const todayDate = usage.today && usage.today.date ? usage.today.date : selectedDate;
 
         if (!list.length) {
+          while (recordsBody.firstChild) recordsBody.removeChild(recordsBody.firstChild);
+          recordViews.clear();
+          liveViews = [];
+          stopLiveClock();
           recordsEmpty.hidden = false;
           recordsEmpty.textContent = selectedDate && selectedDate !== todayDate
             ? selectedDate + ' 暂无请求记录。'
@@ -1410,120 +1694,51 @@ function renderConfigPanelHtml(webview: vscode.Webview): string {
         if (recordsPage < 1) recordsPage = 1;
         const pageStart = (recordsPage - 1) * RECORDS_PAGE_SIZE;
         const visible = list.slice(pageStart, pageStart + RECORDS_PAGE_SIZE);
-        const fragment = document.createDocumentFragment();
+        const visibleIds = new Set();
+        const rowsToAppend = [];
+        liveViews = [];
+        const nowMs = Date.now();
         visible.forEach(function (record) {
-          if (!record) return;
-          const status = record.status || 'completed';
-          const estimated = Boolean(record.estimated);
-          const estimatedPrefix = estimated ? '~' : '';
-          const streaming = status === 'streaming';
-          const waiting = streaming && typeof record.firstChunkAt !== 'number';
-          const row = document.createElement('tr');
-          row.className = 'record-row' + (streaming ? ' record-row-streaming' : '');
-
-          const timeCell = makeMetricCell(
-            'record-time',
-            formatTime(record.startedAt),
-            record.model || '',
-            typeof record.startedAt === 'number' && Number.isFinite(record.startedAt)
-              ? new Date(record.startedAt).toLocaleString('zh-CN', { hour12: false })
-              : '',
-          );
-          row.appendChild(timeCell);
-
-          const statusCell = document.createElement('td');
-          const badge = document.createElement('span');
-          let statusLabel = '完成';
-          let statusClass = 'status-completed';
-          if (waiting) {
-            statusLabel = '等待响应';
-            statusClass = 'status-waiting';
-          } else if (streaming) {
-            statusLabel = '输出中';
-            statusClass = 'status-streaming';
-          } else if (status === 'failed') {
-            statusLabel = '失败';
-            statusClass = 'status-failed';
-          } else if (status === 'cancelled') {
-            statusLabel = '已取消';
-            statusClass = 'status-cancelled';
+          if (!record || !record.id) return;
+          visibleIds.add(record.id);
+          let view = recordViews.get(record.id);
+          if (!view) {
+            view = createRecordRow();
+            recordViews.set(record.id, view);
           }
-          badge.className = 'record-status ' + statusClass;
-          badge.textContent = statusLabel;
-          if (status === 'failed' && record.error) {
-            badge.title = String(record.error);
-          }
-          statusCell.appendChild(badge);
-          row.appendChild(statusCell);
-
-          const prompt = Number(record.promptTokens) || 0;
-          const cache = Number(record.cacheHitTokens) || 0;
-          const completion = Number(record.completionTokens) || 0;
-          const reasoning = Number(record.reasoningTokens) || 0;
-
-          const reasoningMain =
-            reasoning > 0 ? estimatedPrefix + formatCompact(reasoning) : streaming ? '…' : '—';
-          const reasoningTitle =
-            reasoning > 0 ? estimatedPrefix + reasoning.toLocaleString('en-US') + ' 思考 tokens' : '';
-          row.appendChild(makeMetricCell('num', reasoningMain, '', reasoningTitle));
-
-          const inputMain =
-            prompt > 0 ? estimatedPrefix + formatCompact(prompt) : streaming ? '…' : '—';
-          const inputTitle =
-            prompt > 0 ? estimatedPrefix + prompt.toLocaleString('en-US') + ' 输入 tokens' : '';
-          row.appendChild(makeMetricCell('num', inputMain, '', inputTitle));
-
-          const outputMain =
-            completion > 0 ? estimatedPrefix + formatCompact(completion) : streaming ? '…' : '—';
-          const outputTitle =
-            completion > 0 ? estimatedPrefix + completion.toLocaleString('en-US') + ' 输出 tokens' : '';
-          row.appendChild(makeMetricCell('num', outputMain, '', outputTitle));
-
-          let cacheRateText = '—';
-          let cacheRateTitle =
-            prompt > 0
-              ? '缓存命中 ' + cache.toLocaleString('en-US') + ' / 输入 ' + prompt.toLocaleString('en-US')
-              : '';
-          if (prompt > 0 && (cache > 0 || (!streaming && !estimated))) {
-            const rate = Math.min(100, Math.max(0, (cache / prompt) * 100));
-            cacheRateText = rate.toFixed(1) + '%';
-          }
-          row.appendChild(makeMetricCell('num', cacheRateText, '', cacheRateTitle));
-
-          const durationText =
-            typeof record.durationMs === 'number' && Number.isFinite(record.durationMs)
-              ? formatDuration(record.durationMs)
-              : '—';
-          row.appendChild(makeMetricCell('num', durationText, ''));
-
-          let firstChunkText = '—';
-          if (typeof record.ttftMs === 'number' && Number.isFinite(record.ttftMs)) {
-            firstChunkText = formatDuration(record.ttftMs);
-          } else if (streaming) {
-            firstChunkText = '…';
-          }
-          row.appendChild(makeMetricCell('num', firstChunkText, ''));
-
-          let speedText = '—';
-          if (
-            typeof record.outputSpeed === 'number' &&
-            Number.isFinite(record.outputSpeed) &&
-            record.outputSpeed > 0
-          ) {
-            speedText = record.outputSpeed.toFixed(1) + ' t/s';
-          } else if (streaming && !waiting) {
-            speedText = '…';
-          }
-          row.appendChild(makeMetricCell('num', speedText, ''));
-
-          fragment.appendChild(row);
+          applyRecordToRow(view, record, nowMs);
+          if ((record.status || 'completed') === 'streaming') liveViews.push(view);
+          rowsToAppend.push(view.row);
         });
-        recordsBody.appendChild(fragment);
+
+        let sameOrder = recordsBody.children.length === rowsToAppend.length;
+        if (sameOrder) {
+          for (let i = 0; i < rowsToAppend.length; i += 1) {
+            if (recordsBody.children[i] !== rowsToAppend[i]) {
+              sameOrder = false;
+              break;
+            }
+          }
+        }
+        if (!sameOrder) {
+          const fragment = document.createDocumentFragment();
+          rowsToAppend.forEach(function (row) {
+            fragment.appendChild(row);
+          });
+          while (recordsBody.firstChild) recordsBody.removeChild(recordsBody.firstChild);
+          recordsBody.appendChild(fragment);
+        }
+        for (const id of [...recordViews.keys()]) {
+          if (!visibleIds.has(id)) recordViews.delete(id);
+        }
 
         recordsPager.hidden = list.length <= RECORDS_PAGE_SIZE;
         recordsPageInfo.textContent = '第 ' + recordsPage + ' / ' + recordsTotalPages + ' 页';
         recordsPrevBtn.disabled = recordsPage <= 1;
         recordsNextBtn.disabled = recordsPage >= recordsTotalPages;
+
+        if (liveViews.length > 0) ensureLiveClock();
+        else stopLiveClock();
       }
 
       function renderQuota(state) {
@@ -1635,59 +1850,95 @@ function renderConfigPanelHtml(webview: vscode.Webview): string {
         const configured = Boolean(state.baseUrl) && !state.baseUrlError && state.hasApiKey;
 
         if (!baseDirty || actionInFlight) {
-          baseInput.value = state.baseUrl || '';
+          const nextBase = state.baseUrl || '';
+          if (baseInput.value !== nextBase) baseInput.value = nextBase;
         }
         if (state.baseUrlError) {
           baseError.hidden = false;
-          baseError.textContent = state.baseUrlError;
+          setElementText(baseError, state.baseUrlError);
         } else {
           baseError.hidden = true;
-          baseError.textContent = '';
+          setElementText(baseError, '');
         }
-        if (state.hasApiKey) {
-          keyInput.placeholder = '已保存；输入新值可替换，留空保持不变';
-          keyHint.textContent = 'API Key 已保存到 VS Code 安全存储。';
-        } else {
-          keyInput.placeholder = 'ocga_...';
-          keyHint.textContent = '尚未保存 API Key。';
-        }
+        const keyPlaceholder = state.hasApiKey
+          ? '已保存；输入新值可替换，留空保持不变'
+          : 'ocga_...';
+        const keyHintText = state.hasApiKey
+          ? 'API Key 已保存到 VS Code 安全存储。'
+          : '尚未保存 API Key。';
+        if (keyInput.placeholder !== keyPlaceholder) keyInput.placeholder = keyPlaceholder;
+        setElementText(keyHint, keyHintText);
 
+        let pillText = '未配置';
+        let pillClass = 'pill pill-idle';
         if (state.baseUrlError) {
-          statusPill.textContent = '配置有误';
-          statusPill.className = 'pill pill-warn';
+          pillText = '配置有误';
+          pillClass = 'pill pill-warn';
         } else if (configured) {
-          statusPill.textContent = '已配置';
-          statusPill.className = 'pill pill-ok';
+          pillText = '已配置';
+          pillClass = 'pill pill-ok';
         } else if (state.baseUrl || state.hasApiKey) {
-          statusPill.textContent = '待完成配置';
-          statusPill.className = 'pill pill-warn';
-        } else {
-          statusPill.textContent = '未配置';
-          statusPill.className = 'pill pill-idle';
+          pillText = '待完成配置';
+          pillClass = 'pill pill-warn';
         }
+        setElementText(statusPill, pillText);
+        if (statusPill.className !== pillClass) statusPill.className = pillClass;
 
         statsUnconfigured.hidden = configured;
         statsContent.hidden = !configured;
         if (configured) {
           renderToday(state);
-          renderQuota(state);
-          renderDayBar(state);
+          const quotaSig = JSON.stringify((state.usage && state.usage.quota) || null);
+          if (quotaSig !== quotaSignature) {
+            quotaSignature = quotaSig;
+            renderQuota(state);
+          }
+          const days = state.usage && Array.isArray(state.usage.days) ? state.usage.days : [];
+          const daySig = JSON.stringify([
+            state.usage && state.usage.selectedDate,
+            state.usage && state.usage.today && state.usage.today.date,
+            days,
+          ]);
+          if (daySig !== dayBarSignature) {
+            dayBarSignature = daySig;
+            renderDayBar(state);
+          }
         } else {
           dayBar.hidden = true;
+          dayBarSignature = '';
         }
         renderRecords(state);
 
         const catalog = state.catalog || { source: 'default', models: [] };
-        if (!state.baseUrl) {
-          catalogMeta.textContent = '尚未配置服务地址';
-        } else if (catalog.source === 'cache' && catalog.fetchedAt) {
-          catalogMeta.textContent = '来源：已手动更新（' + new Date(catalog.fetchedAt).toLocaleString() + '），共 ' + (catalog.models ? catalog.models.length : 0) + ' 个模型';
-        } else if (catalog.source === 'cache') {
-          catalogMeta.textContent = '来源：已手动更新，共 ' + (catalog.models ? catalog.models.length : 0) + ' 个模型';
-        } else {
-          catalogMeta.textContent = '来源：内置默认列表（尚未手动更新）';
+        const catalogSig =
+          (state.baseUrl || '') +
+          '|' +
+          (state.baseUrlError || '') +
+          '|' +
+          JSON.stringify(catalog);
+        if (catalogSig !== modelsSignature) {
+          modelsSignature = catalogSig;
+          if (!state.baseUrl) {
+            setElementText(catalogMeta, '尚未配置服务地址');
+          } else if (catalog.source === 'cache' && catalog.fetchedAt) {
+            setElementText(
+              catalogMeta,
+              '来源：已手动更新（' +
+                new Date(catalog.fetchedAt).toLocaleString() +
+                '），共 ' +
+                (catalog.models ? catalog.models.length : 0) +
+                ' 个模型',
+            );
+          } else if (catalog.source === 'cache') {
+            setElementText(
+              catalogMeta,
+              '来源：已手动更新，共 ' + (catalog.models ? catalog.models.length : 0) + ' 个模型',
+            );
+          } else {
+            setElementText(catalogMeta, '来源：内置默认列表（尚未手动更新）');
+          }
+          renderModels(state);
         }
-        renderModels(state);
         if (!actionInFlight) {
           applyAvailability(state);
         }
@@ -1707,10 +1958,29 @@ function renderConfigPanelHtml(webview: vscode.Webview): string {
         setBusy(false);
       }
 
+      let pendingState = null;
+      let stateFrame = 0;
+
+      function scheduleStateRender(state) {
+        pendingState = state || {};
+        if (stateFrame) return;
+        const run = function () {
+          stateFrame = 0;
+          if (!pendingState) return;
+          const next = pendingState;
+          pendingState = null;
+          renderState(next);
+        };
+        stateFrame =
+          typeof requestAnimationFrame === 'function'
+            ? requestAnimationFrame(run)
+            : setTimeout(run, 16);
+      }
+
       window.addEventListener('message', function (event) {
         const message = event.data || {};
         if (message.type === 'state') {
-          renderState(message.state || {});
+          scheduleStateRender(message.state);
         } else if (message.type === 'notice') {
           handleNotice(message);
         }

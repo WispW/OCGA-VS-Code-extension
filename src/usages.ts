@@ -66,6 +66,8 @@ export interface UsageRequestRecord {
   readonly reasoningTokens: number;
   readonly totalTokens: number;
   readonly estimated: boolean;
+  /** Reasoning effort level sent with the request (e.g. none/low/high/max). */
+  readonly effort?: string;
   readonly ttftMs?: number;
   readonly durationMs?: number;
   readonly outputSpeed?: number;
@@ -74,6 +76,7 @@ export interface UsageRequestRecord {
 
 export interface StartRequestOptions {
   readonly promptTokensEstimate?: number;
+  readonly effort?: string;
 }
 
 export interface UsageRequestUpdate {
@@ -350,7 +353,7 @@ const DAY_FILE_PATTERN = /^(\d{4}-\d{2}-\d{2})\.jsonl$/;
 const MAX_STORED_REQUEST_RECORDS = 500;
 const MAX_HISTORY_DAYS = 60;
 const DATE_KEY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
-const ACTIVE_FLUSH_MS = 250;
+const ACTIVE_FLUSH_MS = 16;
 const ACTIVE_HEARTBEAT_MS = 30_000;
 const ACTIVE_STALE_MS = 120_000;
 const ACTIVE_FILE_MAX_AGE_MS = 2 * 24 * 60 * 60 * 1000;
@@ -394,6 +397,7 @@ function withTiming(record: UsageRequestRecord, nowMs: number): UsageRequestReco
     reasoningTokens: record.reasoningTokens,
     totalTokens: record.totalTokens,
     estimated: record.estimated,
+    ...(record.effort !== undefined ? { effort: record.effort } : {}),
     ...(ttftMs !== undefined ? { ttftMs } : {}),
     ...(durationMs !== undefined ? { durationMs } : {}),
     ...(outputSpeed !== undefined ? { outputSpeed } : {}),
@@ -425,6 +429,10 @@ function restoreTerminalRecord(value: unknown): UsageRequestRecord | undefined {
     typeof value.error === 'string' && value.error.trim()
       ? value.error.trim().slice(0, 500)
       : undefined;
+  const effort =
+    typeof value.effort === 'string' && value.effort.trim()
+      ? value.effort.trim().slice(0, 32)
+      : undefined;
 
   return {
     id: value.id,
@@ -439,6 +447,7 @@ function restoreTerminalRecord(value: unknown): UsageRequestRecord | undefined {
     reasoningTokens: numericField(value, 'reasoningTokens'),
     totalTokens: numericField(value, 'totalTokens'),
     estimated: value.estimated === true,
+    ...(effort ? { effort } : {}),
     ...(ttftMs !== undefined ? { ttftMs } : {}),
     ...(durationMs !== undefined ? { durationMs } : {}),
     ...(outputSpeed !== undefined ? { outputSpeed } : {}),
@@ -464,6 +473,10 @@ function restoreStreamingRecord(value: unknown): UsageRequestRecord | undefined 
   const promptTokens = numericField(value, 'promptTokens');
   const completionTokens = numericField(value, 'completionTokens');
   const totalTokens = numericField(value, 'totalTokens') || promptTokens + completionTokens;
+  const effort =
+    typeof value.effort === 'string' && value.effort.trim()
+      ? value.effort.trim().slice(0, 32)
+      : undefined;
   return {
     id: value.id,
     model: value.model,
@@ -476,6 +489,7 @@ function restoreStreamingRecord(value: unknown): UsageRequestRecord | undefined 
     reasoningTokens: numericField(value, 'reasoningTokens'),
     totalTokens,
     estimated: value.estimated !== false,
+    ...(effort ? { effort } : {}),
   };
 }
 
@@ -872,6 +886,86 @@ export class UsageStore implements UsageRecorder {
   }
 
   /**
+   * Returns everything the stats panel needs for a single refresh, scanning
+   * shared files once instead of once per query. Used at high refresh rates
+   * while streaming so repeated disk scans do not pile up.
+   */
+  getOverview(selectedDate?: string): {
+    readonly today: TodayUsage;
+    readonly selectedDate: string;
+    readonly day: TodayUsage;
+    readonly days: readonly {
+      readonly date: string;
+      readonly requests: number;
+      readonly totalTokens: number;
+    }[];
+    readonly records: readonly UsageRequestRecord[];
+  } {
+    const nowDate = this.now();
+    const todayDate = localDateString(nowDate);
+    this.refreshDays();
+    this.pruneExpiredDays(false);
+    this.refreshActive();
+
+    const todayBucket = this.days.get(todayDate);
+    const today = todayBucket ? cloneTodayUsage(todayBucket.summary) : emptyToday(todayDate);
+
+    const dates = new Set<string>([todayDate]);
+    for (const [date, bucket] of this.days) {
+      if (
+        bucket.summary.requests > 0 ||
+        bucket.summary.totalTokens > 0 ||
+        bucket.records.size > 0
+      ) {
+        dates.add(date);
+      }
+    }
+    const sortedDates = [...dates].sort((a, b) => (a < b ? 1 : a > b ? -1 : 0));
+    const resolvedDate =
+      selectedDate && sortedDates.includes(selectedDate) ? selectedDate : todayDate;
+
+    const selectedBucket = this.days.get(resolvedDate);
+    const day =
+      resolvedDate === todayDate
+        ? today
+        : selectedBucket
+          ? cloneTodayUsage(selectedBucket.summary)
+          : emptyToday(resolvedDate);
+    const records = this.collectRecords(resolvedDate, todayDate, nowDate.getTime());
+    const days = sortedDates.map((date) => {
+      const bucket = this.days.get(date);
+      const summary = date === todayDate ? today : bucket ? bucket.summary : emptyToday(date);
+      return {
+        date,
+        requests: summary.requests,
+        totalTokens: summary.totalTokens,
+      };
+    });
+
+    return { today, selectedDate: resolvedDate, day, days, records };
+  }
+
+  private collectRecords(
+    targetDate: string,
+    todayDate: string,
+    nowMs: number,
+  ): UsageRequestRecord[] {
+    const bucket = this.days.get(targetDate);
+    const persisted = bucket ? [...bucket.records.values()].map(cloneRequestRecord) : [];
+    if (targetDate !== todayDate) {
+      return sortRecordsNewestFirst(persisted).slice(0, MAX_STORED_REQUEST_RECORDS);
+    }
+    const merged = new Map<string, UsageRequestRecord>();
+    for (const record of [...this.live.values(), ...this.remoteActive.values()]) {
+      merged.set(record.id, cloneRequestRecord(withTiming(record, nowMs)));
+    }
+    for (const record of persisted) {
+      merged.set(record.id, record);
+    }
+    return sortRecordsNewestFirst([...merged.values()]).slice(0, MAX_STORED_REQUEST_RECORDS);
+  }
+
+  /**
    * Returns request records newest first. Today's records include live
    * streaming requests from this and other windows; persisted records win when
    * a request has just finished.
@@ -882,23 +976,10 @@ export class UsageStore implements UsageRecorder {
     const targetDate = date ?? todayDate;
     this.refreshDays();
     this.pruneExpiredDays(false);
-    const bucket = this.days.get(targetDate);
-    const persisted = bucket
-      ? [...bucket.records.values()].map(cloneRequestRecord)
-      : [];
-    if (targetDate !== todayDate) {
-      return sortRecordsNewestFirst(persisted).slice(0, MAX_STORED_REQUEST_RECORDS);
+    if (targetDate === todayDate) {
+      this.refreshActive();
     }
-    this.refreshActive();
-    const nowMs = nowDate.getTime();
-    const merged = new Map<string, UsageRequestRecord>();
-    for (const record of [...this.live.values(), ...this.remoteActive.values()]) {
-      merged.set(record.id, cloneRequestRecord(withTiming(record, nowMs)));
-    }
-    for (const record of persisted) {
-      merged.set(record.id, record);
-    }
-    return sortRecordsNewestFirst([...merged.values()]).slice(0, MAX_STORED_REQUEST_RECORDS);
+    return this.collectRecords(targetDate, todayDate, nowDate.getTime());
   }
 
   /** Returns the list of dates that have usage or request records, newest first. */
@@ -921,7 +1002,8 @@ export class UsageStore implements UsageRecorder {
 
   /** Returns the summary and request records for any local date. */
   getDayHistory(date: string): UsageDayHistory {
-    const todayDate = localDateString(this.now());
+    const nowDate = this.now();
+    const todayDate = localDateString(nowDate);
     this.refreshDays();
     this.pruneExpiredDays(false);
     if (date === todayDate) {
@@ -948,6 +1030,10 @@ export class UsageStore implements UsageRecorder {
   startRequest(model: string, options: StartRequestOptions = {}): string {
     const startedAt = this.now().getTime();
     const promptTokens = Math.max(0, Math.round(options.promptTokensEstimate ?? 0));
+    const effort =
+      typeof options.effort === 'string' && options.effort.trim()
+        ? options.effort.trim().slice(0, 32)
+        : undefined;
     const id = `req_${startedAt.toString(36)}_${this.instanceId.slice(0, 4)}_${randomBytes(3).toString('hex')}`;
     const record: UsageRequestRecord = {
       id,
@@ -960,6 +1046,7 @@ export class UsageStore implements UsageRecorder {
       reasoningTokens: 0,
       totalTokens: promptTokens,
       estimated: true,
+      ...(effort ? { effort } : {}),
     };
     this.live.set(id, record);
     this.flushOwnActiveNow();

@@ -18,11 +18,11 @@ import {
 import type { OcgaClient } from './ocga/client';
 import { OcgaCancelledError } from './ocga/errors';
 import { assistantMessageReasoningKey, ReasoningCache } from './reasoning';
-import { estimateMessageTokens, estimateTextTokens } from './token-count';
+import { estimateMessageTokens, estimateTextTokens, IncrementalTokenEstimator } from './token-count';
 import { parseTokenUsage, type UsageRecorder } from './usages';
 
 const PROVIDER_VENDOR = 'ocga';
-const LIVE_ESTIMATE_INTERVAL_MS = 100;
+const LIVE_ESTIMATE_INTERVAL_MS = 16;
 
 export class OcgaChatModelProvider
   implements vscode.LanguageModelChatProvider<vscode.LanguageModelChatInformation>, vscode.Disposable
@@ -113,11 +113,17 @@ export class OcgaChatModelProvider
     let requestId: string | undefined;
     let settled = false;
     try {
-      requestId = this.usage?.startRequest(upstreamModelId, { promptTokensEstimate });
+      requestId = this.usage?.startRequest(upstreamModelId, {
+        promptTokensEstimate,
+        ...(reasoningEffort ? { effort: reasoningEffort } : {}),
+      });
       const activeRequestId = requestId;
       let responseText = '';
       let streamingReasoning = '';
       let streamingToolCalls = '';
+      const textEstimator = new IncrementalTokenEstimator();
+      const reasoningEstimator = new IncrementalTokenEstimator();
+      const toolEstimator = new IncrementalTokenEstimator();
       let lastLiveReportAt = 0;
       const reportLiveEstimate = (): void => {
         if (!activeRequestId) {
@@ -128,10 +134,11 @@ export class OcgaChatModelProvider
           return;
         }
         lastLiveReportAt = nowMs;
-        const completionTokens = estimateTextTokens(
-          `${responseText}${streamingReasoning}${streamingToolCalls}`,
-        );
-        const reasoningTokens = streamingReasoning ? estimateTextTokens(streamingReasoning) : 0;
+        const completionTokens =
+          textEstimator.value() +
+          reasoningEstimator.value() +
+          toolEstimator.value();
+        const reasoningTokens = reasoningEstimator.value();
         this.usage?.updateRequest(activeRequestId, { completionTokens, reasoningTokens });
       };
 
@@ -147,6 +154,7 @@ export class OcgaChatModelProvider
         },
         onReasoning: (text) => {
           streamingReasoning += text;
+          reasoningEstimator.add(text);
           reportLiveEstimate();
           if (reasoningEffort !== 'none' && !token.isCancellationRequested) {
             reportThinkingPart(progress, text);
@@ -154,10 +162,12 @@ export class OcgaChatModelProvider
         },
         onToolCallDelta: (text) => {
           streamingToolCalls += text;
+          toolEstimator.add(text);
           reportLiveEstimate();
         },
         onText: (text) => {
           responseText += text;
+          textEstimator.add(text);
           reportLiveEstimate();
           if (!token.isCancellationRequested) {
             progress.report(new vscode.LanguageModelTextPart(text));

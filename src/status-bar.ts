@@ -17,6 +17,8 @@ import {
 export class OcgaStatusBar implements vscode.Disposable {
   private readonly item: vscode.StatusBarItem;
   private refreshVersion = 0;
+  private refreshPromise?: Promise<void>;
+  private refreshQueued = false;
 
   constructor(
     private readonly config: ConfigManager,
@@ -29,7 +31,26 @@ export class OcgaStatusBar implements vscode.Disposable {
     this.item.show();
   }
 
-  async refresh(): Promise<void> {
+  refresh(): Promise<void> {
+    if (this.refreshPromise) {
+      this.refreshQueued = true;
+      return this.refreshPromise;
+    }
+    const run = (async () => {
+      try {
+        do {
+          this.refreshQueued = false;
+          await this.doRefresh();
+        } while (this.refreshQueued);
+      } finally {
+        this.refreshPromise = undefined;
+      }
+    })();
+    this.refreshPromise = run;
+    return run;
+  }
+
+  private async doRefresh(): Promise<void> {
     const version = ++this.refreshVersion;
     const settings = this.config.getSettings();
     const apiKey = await this.config.getApiKey();

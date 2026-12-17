@@ -242,11 +242,12 @@ test('UsageStore records streaming requests and settles with real usage', (t) =>
     current = new Date(current.getTime() + ms);
   };
 
-  const firstId = store.startRequest('model-a', { promptTokensEstimate: 80 });
+  const firstId = store.startRequest('model-a', { promptTokensEstimate: 80, effort: 'high' });
   let live = store.getRecords()[0]!;
   assert.equal(live.id, firstId);
   assert.equal(live.status, 'streaming');
   assert.equal(live.model, 'model-a');
+  assert.equal(live.effort, 'high');
   assert.equal(live.promptTokens, 80);
   assert.equal(live.completionTokens, 0);
   assert.equal(live.totalTokens, 80);
@@ -285,6 +286,7 @@ test('UsageStore records streaming requests and settles with real usage', (t) =>
   assert.equal(finished.id, firstId);
   assert.equal(finished.status, 'completed');
   assert.equal(finished.estimated, false);
+  assert.equal(finished.effort, 'high');
   assert.equal(finished.promptTokens, 100);
   assert.equal(finished.completionTokens, 20);
   assert.equal(finished.cacheHitTokens, 40);
@@ -613,12 +615,13 @@ test('UsageStore shares records and live requests across windows', async (t) => 
   const windowB = new UsageStore({ directory: dir, now, instanceId: 'window-b' });
 
   // Window A starts streaming; window B sees the live request immediately.
-  const liveId = windowA.startRequest('model-a', { promptTokensEstimate: 30 });
+  const liveId = windowA.startRequest('model-a', { promptTokensEstimate: 30, effort: 'max' });
   let recordsB = windowB.getRecords();
   assert.equal(recordsB.length, 1);
   assert.equal(recordsB[0]!.id, liveId);
   assert.equal(recordsB[0]!.status, 'streaming');
   assert.equal(recordsB[0]!.model, 'model-a');
+  assert.equal(recordsB[0]!.effort, 'max');
   assert.equal(recordsB[0]!.promptTokens, 30);
   assert.equal(recordsB[0]!.estimated, true);
 
