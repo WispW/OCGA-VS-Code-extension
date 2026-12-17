@@ -14,7 +14,10 @@ export function activate(context: vscode.ExtensionContext): void {
   const config = new ConfigManager(context);
   const catalog = new ModelCatalog(context.globalState);
   const client = new OcgaClient({ userAgent: `ocga-vscode/${version}` });
-  const usageService = new UsageService(config, client, context.globalState);
+  const usageService = new UsageService(config, client, {
+    storagePath: context.globalStorageUri.fsPath,
+    legacyState: context.globalState,
+  });
   const provider = new OcgaChatModelProvider(config, catalog, client, usageService);
   const statusBar = new OcgaStatusBar(config, catalog, usageService);
   const configPanel = new ConfigPanel(context.extensionUri, config, catalog, client, provider, usageService);

@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { createServer, type IncomingMessage } from 'node:http';
 import Module, { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
@@ -354,10 +356,84 @@ try {
 
 test('extension integrates manage commands, model catalog and chat streaming', async (t) => {
   const globalState = new FakeMemento();
+  const storageDir = mkdtempSync(path.join(tmpdir(), 'ocga-extension-storage-'));
+  const pad2 = (value: number) => String(value).padStart(2, '0');
+  const formatLocalDate = (date: Date) =>
+    `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
+  const now = new Date();
+  const todayDate = formatLocalDate(now);
+  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1, 12, 0, 0);
+  const yesterdayDate = formatLocalDate(yesterday);
+  const yesterdayStartedAt = yesterday.getTime();
+  await globalState.update('ocga.usages.history.v1', {
+    days: {
+      [yesterdayDate]: {
+        summary: {
+          date: yesterdayDate,
+          promptTokens: 30,
+          completionTokens: 6,
+          cacheHitTokens: 10,
+          reasoningTokens: 2,
+          totalTokens: 36,
+          requests: 2,
+          estimatedRequests: 0,
+          models: [
+            {
+              model: 'yesterday-model',
+              requests: 2,
+              promptTokens: 30,
+              completionTokens: 6,
+              cacheHitTokens: 10,
+              reasoningTokens: 2,
+              totalTokens: 36,
+              estimatedRequests: 0,
+            },
+          ],
+        },
+        records: [
+          {
+            id: 'req_yesterday_2',
+            model: 'yesterday-model',
+            startedAt: yesterdayStartedAt + 10_000,
+            firstChunkAt: yesterdayStartedAt + 10_080,
+            finishedAt: yesterdayStartedAt + 10_500,
+            status: 'completed',
+            promptTokens: 20,
+            completionTokens: 4,
+            cacheHitTokens: 10,
+            reasoningTokens: 2,
+            totalTokens: 24,
+            estimated: false,
+            ttftMs: 80,
+            durationMs: 420,
+            outputSpeed: 4 / 0.42,
+          },
+          {
+            id: 'req_yesterday_1',
+            model: 'yesterday-model',
+            startedAt: yesterdayStartedAt,
+            firstChunkAt: yesterdayStartedAt + 120,
+            finishedAt: yesterdayStartedAt + 620,
+            status: 'completed',
+            promptTokens: 10,
+            completionTokens: 2,
+            cacheHitTokens: 0,
+            reasoningTokens: 0,
+            totalTokens: 12,
+            estimated: true,
+            ttftMs: 120,
+            durationMs: 500,
+            outputSpeed: 4,
+          },
+        ],
+      },
+    },
+  });
   const subscriptions: Array<{ dispose?(): void }> = [];
   extensionModule.activate({
     subscriptions,
     globalState,
+    globalStorageUri: { path: storageDir, fsPath: storageDir },
     secrets: secretsApi,
     extensionUri: { path: '/tmp/ocga-extension', fsPath: '/tmp/ocga-extension' },
     extension: { packageJSON: { version: '2026.12.17' } },
@@ -588,7 +664,16 @@ test('extension integrates manage commands, model catalog and chat streaming', a
       assert.match(panel.webview.html, /id="btn-back-stats"/);
       assert.match(panel.webview.html, /id="records-body"/);
       assert.match(panel.webview.html, /id="records-summary"/);
-      assert.match(panel.webview.html, /id="btn-records-more"/);
+      assert.match(panel.webview.html, /id="records-pager"/);
+      assert.match(panel.webview.html, /id="records-page-info"/);
+      assert.match(panel.webview.html, /id="btn-records-prev"/);
+      assert.match(panel.webview.html, /id="btn-records-next"/);
+      assert.match(panel.webview.html, /id="day-bar"/);
+      assert.match(panel.webview.html, /id="today-total-label"/);
+      assert.match(
+        panel.webview.html,
+        /<th>时间<\/th>\s*<th>状态<\/th>\s*<th class="num">思考<\/th>\s*<th class="num">输入<\/th>\s*<th class="num">输出<\/th>\s*<th class="num">缓存率<\/th>\s*<th class="num">耗时<\/th>\s*<th class="num">首字<\/th>\s*<th class="num">速度<\/th>/,
+      );
       assert.match(panel.webview.html, /id="base-url"/);
       assert.match(panel.webview.html, /id="api-key"/);
       assert.doesNotMatch(panel.webview.html, /id="reasoning-effort"/);
@@ -598,6 +683,15 @@ test('extension integrates manage commands, model catalog and chat streaming', a
       const scriptMatch = panel.webview.html.match(/<script nonce="([^"]+)">([\s\S]*?)<\/script>/);
       assert.ok(scriptMatch, 'panel script tag should exist');
       assert.doesNotThrow(() => new Function(scriptMatch[2]));
+      assert.match(scriptMatch[2], /等待响应/);
+      assert.match(scriptMatch[2], /输出中/);
+      assert.match(scriptMatch[2], /type: 'setDate'/);
+      assert.match(scriptMatch[2], /RECORDS_PAGE_SIZE = 10/);
+      assert.match(scriptMatch[2], /第 ' \+ recordsPage \+ ' \/ ' \+ recordsTotalPages \+ ' 页/);
+      assert.match(panel.webview.html, /上一页/);
+      assert.match(panel.webview.html, /下一页/);
+      assert.match(panel.webview.html, /min-height: 100vh/);
+      assert.match(panel.webview.html, /\.container \{ width: 100%; max-width: 1200px; margin: auto; \}/);
       const htmlIds = [...panel.webview.html.matchAll(/ id="([^"]+)"/g)].map((match) => match[1]);
       assert.equal(new Set(htmlIds).size, htmlIds.length, 'panel HTML ids should be unique');
       const referencedIds = [...scriptMatch[2].matchAll(/getElementById\('([^']+)'\)/g)].map(
@@ -618,6 +712,13 @@ test('extension integrates manage commands, model catalog and chat streaming', a
       assert.equal(initialState.usage.today.totalTokens, 0);
       assert.equal(initialState.usage.quota.status, 'idle');
       assert.deepEqual(initialState.usage.records, []);
+      assert.equal(initialState.usage.selectedDate, todayDate);
+      assert.equal(initialState.usage.day.date, todayDate);
+      assert.equal(initialState.usage.day.requests, 0);
+      assert.deepEqual(initialState.usage.days, [
+        { date: todayDate, requests: 0, totalTokens: 0 },
+        { date: yesterdayDate, requests: 2, totalTokens: 36 },
+      ]);
 
       await panel.send({
         type: 'save',
@@ -1037,6 +1138,44 @@ test('extension integrates manage commands, model catalog and chat streaming', a
       assert.equal(statsState.view, 'stats');
     });
 
+    await t.test('panel switches between daily request records', async () => {
+      const panel = webviewPanels[0];
+      assert.equal(panel.viewType, 'ocga.panel');
+
+      await panel.send({ type: 'setDate', date: yesterdayDate });
+      const yesterdayState = panel.postedMessages
+        .filter((message: any) => message.type === 'state')
+        .at(-1).state;
+      assert.equal(yesterdayState.usage.selectedDate, yesterdayDate);
+      assert.equal(yesterdayState.usage.day.date, yesterdayDate);
+      assert.equal(yesterdayState.usage.day.requests, 2);
+      assert.equal(yesterdayState.usage.day.totalTokens, 36);
+      assert.equal(yesterdayState.usage.records.length, 2);
+      assert.deepEqual(
+        yesterdayState.usage.records.map((record: any) => record.id),
+        ['req_yesterday_2', 'req_yesterday_1'],
+      );
+      assert.equal(yesterdayState.usage.records[0].ttftMs, 80);
+      assert.equal(yesterdayState.usage.records[0].durationMs, 420);
+      assert.equal(yesterdayState.usage.today.requests, 8);
+
+      await panel.send({ type: 'setDate', date: todayDate });
+      const todayState = panel.postedMessages
+        .filter((message: any) => message.type === 'state')
+        .at(-1).state;
+      assert.equal(todayState.usage.selectedDate, todayDate);
+      assert.equal(todayState.usage.day.date, todayDate);
+      assert.equal(todayState.usage.day.requests, 8);
+      assert.equal(todayState.usage.records.length, 8);
+
+      // An invalid date message is ignored.
+      await panel.send({ type: 'setDate', date: 'not-a-date' });
+      const ignoredState = panel.postedMessages
+        .filter((message: any) => message.type === 'state')
+        .at(-1).state;
+      assert.equal(ignoredState.usage.selectedDate, todayDate);
+    });
+
     await t.test('streaming requests appear live in records and settle with real usage', async () => {
       const panel = webviewPanels[0];
       await panel.send({ type: 'setView', view: 'stats' });
@@ -1111,7 +1250,11 @@ test('extension integrates manage commands, model catalog and chat streaming', a
       responseKind = 'simple';
     });
   } finally {
+    for (const subscription of subscriptions) {
+      subscription.dispose?.();
+    }
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(storageDir, { recursive: true, force: true });
   }
 });

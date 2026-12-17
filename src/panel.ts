@@ -16,6 +16,12 @@ type FormAction = 'save' | 'test' | 'updateModels';
 type NoticeAction = FormAction | 'clearApiKey' | 'clearBaseUrl' | 'refreshQuota';
 type NoticeLevel = 'info' | 'success' | 'error';
 
+export interface UsageDaySummary {
+  readonly date: string;
+  readonly requests: number;
+  readonly totalTokens: number;
+}
+
 export interface ConfigPanelState {
   readonly view: PanelView;
   readonly baseUrl: string;
@@ -29,6 +35,9 @@ export interface ConfigPanelState {
   readonly usage: {
     readonly today: TodayUsage;
     readonly quota: QuotaState;
+    readonly selectedDate: string;
+    readonly day: TodayUsage;
+    readonly days: readonly UsageDaySummary[];
     readonly records: readonly UsageRequestRecord[];
   };
 }
@@ -49,6 +58,7 @@ function messageOf(error: unknown): string {
 export class ConfigPanel implements vscode.Disposable {
   private panel?: vscode.WebviewPanel;
   private view: PanelView = 'stats';
+  private selectedDate?: string;
 
   constructor(
     private readonly extensionUri: vscode.Uri,
@@ -114,6 +124,25 @@ export class ConfigPanel implements vscode.Disposable {
       readonly models: readonly StoredModelInfo[];
     } = settings.baseUrl ? this.catalog.getSnapshot(settings.baseUrl) : { source: 'default', models: [] };
 
+    const today = this.usage.getToday();
+    const dates = this.usage.getDates();
+    const selectedDate =
+      this.selectedDate && dates.includes(this.selectedDate) ? this.selectedDate : today.date;
+    this.selectedDate = selectedDate;
+    const day = selectedDate === today.date ? today : this.usage.getDayHistory(selectedDate).summary;
+    const records =
+      selectedDate === today.date
+        ? this.usage.getRecords()
+        : this.usage.getRecords(selectedDate);
+    const days: UsageDaySummary[] = dates.map((date) => {
+      const summary = date === today.date ? today : this.usage.getDayHistory(date).summary;
+      return {
+        date,
+        requests: summary.requests,
+        totalTokens: summary.totalTokens,
+      };
+    });
+
     return {
       view: this.view,
       baseUrl,
@@ -125,9 +154,12 @@ export class ConfigPanel implements vscode.Disposable {
         models: snapshot.models,
       },
       usage: {
-        today: cloneTodayUsage(this.usage.getToday()),
+        today: cloneTodayUsage(today),
         quota: this.usage.getQuotaState(),
-        records: this.usage.getRecords(),
+        selectedDate,
+        day: cloneTodayUsage(day),
+        days,
+        records,
       },
     };
   }
@@ -148,6 +180,12 @@ export class ConfigPanel implements vscode.Disposable {
         case 'setView':
           if (message.view === 'settings' || message.view === 'stats') {
             this.view = message.view;
+            await this.refresh();
+          }
+          break;
+        case 'setDate':
+          if (typeof message.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(message.date)) {
+            this.selectedDate = message.date;
             await this.refresh();
           }
           break;
@@ -374,14 +412,18 @@ function renderConfigPanelHtml(webview: vscode.Webview): string {
     * { box-sizing: border-box; }
     body {
       margin: 0;
-      padding: 24px 28px 44px;
+      padding: 24px 28px;
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
       color: var(--vscode-foreground);
       font-family: var(--vscode-font-family);
       font-size: var(--vscode-font-size);
       line-height: 1.5;
       background: transparent;
     }
-    .container { max-width: 860px; margin: 0 auto; }
+    .container { width: 100%; max-width: 1200px; margin: auto; }
     .hero { display: flex; align-items: center; gap: 14px; margin-bottom: 20px; }
     .hero-icon {
       width: 46px;
@@ -658,14 +700,42 @@ function renderConfigPanelHtml(webview: vscode.Webview): string {
       font-family: var(--vscode-editor-font-family, monospace);
       font-size: 12px;
     }
-    .records-table { min-width: 680px; }
+    .records-table { min-width: 960px; }
     .records-table th, .records-table td { vertical-align: top; }
     .record-time {
       color: var(--vscode-descriptionForeground);
       font-variant-numeric: tabular-nums;
       white-space: nowrap;
     }
-    .record-model { max-width: 220px; white-space: normal; overflow-wrap: anywhere; }
+    .day-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-bottom: 14px;
+      align-items: center;
+    }
+    .day-btn {
+      padding: 4px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--vscode-panel-border, rgba(128, 128, 128, 0.35));
+      background: transparent;
+      color: var(--vscode-foreground);
+      font: inherit;
+      font-size: 12px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .day-btn:hover { background: var(--vscode-toolbar-hoverBackground); }
+    .day-btn.active {
+      background: var(--vscode-button-background);
+      color: var(--vscode-button-foreground);
+      border-color: transparent;
+    }
+    .day-label {
+      color: var(--vscode-descriptionForeground);
+      font-size: 12px;
+      margin-right: 4px;
+    }
     .record-main { font-variant-numeric: tabular-nums; white-space: nowrap; }
     .record-detail {
       margin-top: 2px;
@@ -687,7 +757,9 @@ function renderConfigPanelHtml(webview: vscode.Webview): string {
       line-height: 1.5;
       white-space: nowrap;
     }
+    .record-status.status-waiting { color: var(--vscode-editorWarning-foreground, #cca700); border-color: currentColor; }
     .record-status.status-streaming { color: var(--vscode-charts-blue, #3794ff); border-color: currentColor; }
+    .record-status.status-waiting::before,
     .record-status.status-streaming::before {
       content: '';
       width: 6px;
@@ -730,12 +802,25 @@ function renderConfigPanelHtml(webview: vscode.Webview): string {
       justify-content: space-between;
       gap: 10px;
       margin-top: 10px;
+      flex-wrap: wrap;
+    }
+    .records-pager {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .records-page-info {
+      color: var(--vscode-descriptionForeground);
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
     }
     @keyframes record-pulse {
       0%, 100% { opacity: 0.35; transform: scale(0.8); }
       50% { opacity: 1; transform: scale(1); }
     }
     @media (prefers-reduced-motion: reduce) {
+      .record-status.status-waiting::before,
       .record-status.status-streaming::before,
       .records-live::before { animation: none; }
     }
@@ -817,22 +902,22 @@ function renderConfigPanelHtml(webview: vscode.Webview): string {
       <div id="stats-content">
         <section class="stats-grid">
           <article class="stat-card accent">
-            <span class="stat-label">今日已用 Token</span>
+            <span id="today-total-label" class="stat-label">今日已用 Token</span>
             <strong id="today-total" class="stat-value">0</strong>
             <span id="today-total-hint" class="stat-hint">本机成功响应</span>
           </article>
           <article class="stat-card">
-            <span class="stat-label">成功请求</span>
+            <span id="today-requests-label" class="stat-label">成功请求</span>
             <strong id="today-requests" class="stat-value">0</strong>
             <span id="today-requests-hint" class="stat-hint">今日累计</span>
           </article>
           <article class="stat-card">
-            <span class="stat-label">输入 Token</span>
+            <span id="today-input-label" class="stat-label">输入 Token</span>
             <strong id="today-input" class="stat-value">0</strong>
             <span id="today-input-hint" class="stat-hint">缓存命中 0</span>
           </article>
           <article class="stat-card">
-            <span class="stat-label">输出 Token</span>
+            <span id="today-output-label" class="stat-label">输出 Token</span>
             <strong id="today-output" class="stat-value">0</strong>
             <span id="today-output-hint" class="stat-hint">含思考 0</span>
           </article>
@@ -870,25 +955,33 @@ function renderConfigPanelHtml(webview: vscode.Webview): string {
             </div>
             <span id="records-live" class="records-live" hidden>实时</span>
           </div>
+          <div id="day-bar" class="day-bar"></div>
           <div class="table-wrap">
             <table class="stats-table records-table">
               <thead>
                 <tr>
                   <th>时间</th>
-                  <th>模型</th>
                   <th>状态</th>
+                  <th class="num">思考</th>
                   <th class="num">输入</th>
                   <th class="num">输出</th>
-                  <th class="num">合计</th>
+                  <th class="num">缓存率</th>
+                  <th class="num">耗时</th>
+                  <th class="num">首字</th>
+                  <th class="num">速度</th>
                 </tr>
               </thead>
               <tbody id="records-body"></tbody>
             </table>
           </div>
-          <p id="records-empty" class="empty" hidden>今日暂无请求记录。</p>
+          <p id="records-empty" class="empty" hidden>暂无请求记录。</p>
           <div class="records-footer">
             <span id="records-summary" class="muted"></span>
-            <button id="btn-records-more" type="button" class="btn subtle small" hidden>显示更多</button>
+            <div id="records-pager" class="records-pager" hidden>
+              <button id="btn-records-prev" type="button" class="btn subtle small">上一页</button>
+              <span id="records-page-info" class="records-page-info"></span>
+              <button id="btn-records-next" type="button" class="btn subtle small">下一页</button>
+            </div>
           </div>
         </section>
       </div>
@@ -953,19 +1046,27 @@ function renderConfigPanelHtml(webview: vscode.Webview): string {
       const statsUnconfigured = document.getElementById('stats-unconfigured');
       const statsContent = document.getElementById('stats-content');
       const goConfigBtn = document.getElementById('btn-go-config');
+      const todayTotalLabel = document.getElementById('today-total-label');
       const todayTotal = document.getElementById('today-total');
       const todayTotalHint = document.getElementById('today-total-hint');
+      const todayRequestsLabel = document.getElementById('today-requests-label');
       const todayRequests = document.getElementById('today-requests');
       const todayRequestsHint = document.getElementById('today-requests-hint');
+      const todayInputLabel = document.getElementById('today-input-label');
       const todayInput = document.getElementById('today-input');
       const todayInputHint = document.getElementById('today-input-hint');
+      const todayOutputLabel = document.getElementById('today-output-label');
       const todayOutput = document.getElementById('today-output');
       const todayOutputHint = document.getElementById('today-output-hint');
       const recordsBody = document.getElementById('records-body');
       const recordsEmpty = document.getElementById('records-empty');
       const recordsSummary = document.getElementById('records-summary');
-      const recordsMoreBtn = document.getElementById('btn-records-more');
+      const recordsPager = document.getElementById('records-pager');
+      const recordsPageInfo = document.getElementById('records-page-info');
+      const recordsPrevBtn = document.getElementById('btn-records-prev');
+      const recordsNextBtn = document.getElementById('btn-records-next');
       const recordsLive = document.getElementById('records-live');
+      const dayBar = document.getElementById('day-bar');
       const quotaKey = document.getElementById('quota-key');
       const quotaPercent = document.getElementById('quota-percent');
       const quotaLabel = document.getElementById('quota-label');
@@ -993,7 +1094,9 @@ function renderConfigPanelHtml(webview: vscode.Webview): string {
       let baseDirty = false;
       let actionInFlight = '';
       let lastState = null;
-      let recordsVisibleLimit = 50;
+      let recordsPage = 1;
+      let recordsTotalPages = 1;
+      const RECORDS_PAGE_SIZE = 10;
 
       baseInput.addEventListener('input', function () { baseDirty = true; });
       form.addEventListener('submit', function (event) {
@@ -1019,9 +1122,15 @@ function renderConfigPanelHtml(webview: vscode.Webview): string {
         refreshQuotaBtn.textContent = '查询中…';
         vscode.postMessage({ type: 'refreshQuota' });
       });
-      recordsMoreBtn.addEventListener('click', function () {
-        recordsVisibleLimit += 50;
-        renderRecords(lastState && lastState.usage ? lastState.usage.records : []);
+      recordsPrevBtn.addEventListener('click', function () {
+        if (recordsPage <= 1) return;
+        recordsPage -= 1;
+        renderRecords(lastState);
+      });
+      recordsNextBtn.addEventListener('click', function () {
+        if (recordsPage >= recordsTotalPages) return;
+        recordsPage += 1;
+        renderRecords(lastState);
       });
 
       function submitForm(action) {
@@ -1231,9 +1340,46 @@ function renderConfigPanelHtml(webview: vscode.Webview): string {
         return td;
       }
 
-      function renderRecords(records) {
+      function renderDayBar(state) {
+        while (dayBar.firstChild) dayBar.removeChild(dayBar.firstChild);
+        const usage = (state && state.usage) || {};
+        const days = Array.isArray(usage.days) ? usage.days : [];
+        if (!days.length) {
+          dayBar.hidden = true;
+          return;
+        }
+        dayBar.hidden = false;
+        const todayDate = usage.today && usage.today.date ? usage.today.date : usage.selectedDate;
+        const label = document.createElement('span');
+        label.className = 'day-label';
+        label.textContent = '日期';
+        dayBar.appendChild(label);
+        days.forEach(function (day) {
+          if (!day || !day.date) return;
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'day-btn' + (day.date === usage.selectedDate ? ' active' : '');
+          btn.textContent = day.date === todayDate ? '今日 ' + day.date.slice(5) : day.date;
+          btn.title =
+            day.date +
+            ' · ' +
+            formatNumber(day.requests || 0) +
+            ' 次成功请求 · ' +
+            formatNumber(day.totalTokens || 0) +
+            ' tokens';
+          btn.addEventListener('click', function () {
+            if (usage.selectedDate === day.date) return;
+            recordsPage = 1;
+            vscode.postMessage({ type: 'setDate', date: day.date });
+          });
+          dayBar.appendChild(btn);
+        });
+      }
+
+      function renderRecords(state) {
         while (recordsBody.firstChild) recordsBody.removeChild(recordsBody.firstChild);
-        const list = Array.isArray(records) ? records.slice() : [];
+        const usage = (state && state.usage) || {};
+        const list = Array.isArray(usage.records) ? usage.records.slice() : [];
         list.sort(function (a, b) {
           return (Number(b && b.startedAt) || 0) - (Number(a && a.startedAt) || 0);
         });
@@ -1242,18 +1388,28 @@ function renderConfigPanelHtml(webview: vscode.Webview): string {
         }).length;
         recordsLive.hidden = activeCount === 0;
         recordsLive.textContent = activeCount > 0 ? '实时 · ' + activeCount + ' 条进行中' : '实时';
+        const selectedDate = usage.selectedDate || '';
+        const todayDate = usage.today && usage.today.date ? usage.today.date : selectedDate;
 
         if (!list.length) {
           recordsEmpty.hidden = false;
-          recordsMoreBtn.hidden = true;
+          recordsEmpty.textContent = selectedDate && selectedDate !== todayDate
+            ? selectedDate + ' 暂无请求记录。'
+            : '今日暂无请求记录。';
+          recordsPager.hidden = true;
           recordsSummary.textContent = '';
           return;
         }
         recordsEmpty.hidden = true;
+        const prefix = selectedDate && selectedDate !== todayDate ? selectedDate : '今日';
         recordsSummary.textContent =
-          '今日共 ' + list.length + ' 条记录' + (activeCount > 0 ? ' · ' + activeCount + ' 条流式中' : '');
+          prefix + '共 ' + list.length + ' 条记录' + (activeCount > 0 ? ' · ' + activeCount + ' 条进行中' : '');
 
-        const visible = list.slice(0, recordsVisibleLimit);
+        recordsTotalPages = Math.max(1, Math.ceil(list.length / RECORDS_PAGE_SIZE));
+        if (recordsPage > recordsTotalPages) recordsPage = recordsTotalPages;
+        if (recordsPage < 1) recordsPage = 1;
+        const pageStart = (recordsPage - 1) * RECORDS_PAGE_SIZE;
+        const visible = list.slice(pageStart, pageStart + RECORDS_PAGE_SIZE);
         const fragment = document.createDocumentFragment();
         visible.forEach(function (record) {
           if (!record) return;
@@ -1261,29 +1417,29 @@ function renderConfigPanelHtml(webview: vscode.Webview): string {
           const estimated = Boolean(record.estimated);
           const estimatedPrefix = estimated ? '~' : '';
           const streaming = status === 'streaming';
+          const waiting = streaming && typeof record.firstChunkAt !== 'number';
           const row = document.createElement('tr');
           row.className = 'record-row' + (streaming ? ' record-row-streaming' : '');
 
-          const timeCell = document.createElement('td');
-          timeCell.className = 'record-time';
-          timeCell.textContent = formatTime(record.startedAt);
-          if (typeof record.startedAt === 'number' && Number.isFinite(record.startedAt)) {
-            timeCell.title = new Date(record.startedAt).toLocaleString('zh-CN', { hour12: false });
-          }
+          const timeCell = makeMetricCell(
+            'record-time',
+            formatTime(record.startedAt),
+            record.model || '',
+            typeof record.startedAt === 'number' && Number.isFinite(record.startedAt)
+              ? new Date(record.startedAt).toLocaleString('zh-CN', { hour12: false })
+              : '',
+          );
           row.appendChild(timeCell);
-
-          const modelCell = document.createElement('td');
-          modelCell.className = 'mono record-model';
-          modelCell.textContent = record.model || '—';
-          modelCell.title = record.model || '';
-          row.appendChild(modelCell);
 
           const statusCell = document.createElement('td');
           const badge = document.createElement('span');
           let statusLabel = '完成';
           let statusClass = 'status-completed';
-          if (streaming) {
-            statusLabel = '流式中';
+          if (waiting) {
+            statusLabel = '等待响应';
+            statusClass = 'status-waiting';
+          } else if (streaming) {
+            statusLabel = '输出中';
             statusClass = 'status-streaming';
           } else if (status === 'failed') {
             statusLabel = '失败';
@@ -1291,9 +1447,6 @@ function renderConfigPanelHtml(webview: vscode.Webview): string {
           } else if (status === 'cancelled') {
             statusLabel = '已取消';
             statusClass = 'status-cancelled';
-          } else if (estimated) {
-            statusLabel = '估算';
-            statusClass = 'status-estimated';
           }
           badge.className = 'record-status ' + statusClass;
           badge.textContent = statusLabel;
@@ -1305,66 +1458,72 @@ function renderConfigPanelHtml(webview: vscode.Webview): string {
 
           const prompt = Number(record.promptTokens) || 0;
           const cache = Number(record.cacheHitTokens) || 0;
-          const inputMain = prompt > 0 ? estimatedPrefix + formatCompact(prompt) : streaming ? '…' : '—';
-          let inputDetail = '';
-          if (cache > 0 && prompt > 0) {
-            inputDetail = Math.min(100, (cache / prompt) * 100).toFixed(1) + '% 缓存 · 命中 ' + formatCompact(cache);
-          } else if (estimated && prompt > 0) {
-            inputDetail = streaming ? '估算输入' : '本地估算';
-          }
-          const inputTitle =
-            prompt > 0
-              ? estimatedPrefix +
-                prompt.toLocaleString('en-US') +
-                ' 输入 tokens' +
-                (cache > 0 ? ' · ' + cache.toLocaleString('en-US') + ' 缓存命中' : '')
-              : '';
-          row.appendChild(makeMetricCell('num', inputMain, inputDetail, inputTitle));
-
           const completion = Number(record.completionTokens) || 0;
           const reasoning = Number(record.reasoningTokens) || 0;
+
+          const reasoningMain =
+            reasoning > 0 ? estimatedPrefix + formatCompact(reasoning) : streaming ? '…' : '—';
+          const reasoningTitle =
+            reasoning > 0 ? estimatedPrefix + reasoning.toLocaleString('en-US') + ' 思考 tokens' : '';
+          row.appendChild(makeMetricCell('num', reasoningMain, '', reasoningTitle));
+
+          const inputMain =
+            prompt > 0 ? estimatedPrefix + formatCompact(prompt) : streaming ? '…' : '—';
+          const inputTitle =
+            prompt > 0 ? estimatedPrefix + prompt.toLocaleString('en-US') + ' 输入 tokens' : '';
+          row.appendChild(makeMetricCell('num', inputMain, '', inputTitle));
+
           const outputMain =
             completion > 0 ? estimatedPrefix + formatCompact(completion) : streaming ? '…' : '—';
-          const outputParts = [];
-          if (reasoning > 0) outputParts.push('思考 ' + formatCompact(reasoning));
+          const outputTitle =
+            completion > 0 ? estimatedPrefix + completion.toLocaleString('en-US') + ' 输出 tokens' : '';
+          row.appendChild(makeMetricCell('num', outputMain, '', outputTitle));
+
+          let cacheRateText = '—';
+          let cacheRateTitle =
+            prompt > 0
+              ? '缓存命中 ' + cache.toLocaleString('en-US') + ' / 输入 ' + prompt.toLocaleString('en-US')
+              : '';
+          if (prompt > 0 && (cache > 0 || (!streaming && !estimated))) {
+            const rate = Math.min(100, Math.max(0, (cache / prompt) * 100));
+            cacheRateText = rate.toFixed(1) + '%';
+          }
+          row.appendChild(makeMetricCell('num', cacheRateText, '', cacheRateTitle));
+
+          const durationText =
+            typeof record.durationMs === 'number' && Number.isFinite(record.durationMs)
+              ? formatDuration(record.durationMs)
+              : '—';
+          row.appendChild(makeMetricCell('num', durationText, ''));
+
+          let firstChunkText = '—';
           if (typeof record.ttftMs === 'number' && Number.isFinite(record.ttftMs)) {
-            outputParts.push('TTFT ' + formatDuration(record.ttftMs));
+            firstChunkText = formatDuration(record.ttftMs);
+          } else if (streaming) {
+            firstChunkText = '…';
           }
-          if (typeof record.durationMs === 'number' && Number.isFinite(record.durationMs)) {
-            outputParts.push('耗时 ' + formatDuration(record.durationMs));
-          }
+          row.appendChild(makeMetricCell('num', firstChunkText, ''));
+
+          let speedText = '—';
           if (
             typeof record.outputSpeed === 'number' &&
             Number.isFinite(record.outputSpeed) &&
             record.outputSpeed > 0
           ) {
-            outputParts.push(record.outputSpeed.toFixed(1) + ' t/s');
+            speedText = record.outputSpeed.toFixed(1) + ' t/s';
+          } else if (streaming && !waiting) {
+            speedText = '…';
           }
-          if (!outputParts.length && streaming) outputParts.push('等待首包…');
-          const outputTitle =
-            completion > 0
-              ? estimatedPrefix +
-                completion.toLocaleString('en-US') +
-                ' 输出 tokens' +
-                (reasoning > 0 ? ' · 思考 ' + reasoning.toLocaleString('en-US') : '')
-              : '';
-          row.appendChild(makeMetricCell('num', outputMain, outputParts.join(' · '), outputTitle));
-
-          const total = Number(record.totalTokens) || 0;
-          const totalMain = total > 0 ? estimatedPrefix + formatCompact(total) : streaming ? '…' : '—';
-          const totalTitle = total > 0 ? estimatedPrefix + total.toLocaleString('en-US') + ' tokens' : '';
-          row.appendChild(makeMetricCell('num', totalMain, '', totalTitle));
+          row.appendChild(makeMetricCell('num', speedText, ''));
 
           fragment.appendChild(row);
         });
         recordsBody.appendChild(fragment);
 
-        if (list.length > visible.length) {
-          recordsMoreBtn.hidden = false;
-          recordsMoreBtn.textContent = '显示更多（剩余 ' + (list.length - visible.length) + ' 条）';
-        } else {
-          recordsMoreBtn.hidden = true;
-        }
+        recordsPager.hidden = list.length <= RECORDS_PAGE_SIZE;
+        recordsPageInfo.textContent = '第 ' + recordsPage + ' / ' + recordsTotalPages + ' 页';
+        recordsPrevBtn.disabled = recordsPage <= 1;
+        recordsNextBtn.disabled = recordsPage >= recordsTotalPages;
       }
 
       function renderQuota(state) {
@@ -1431,21 +1590,46 @@ function renderConfigPanelHtml(webview: vscode.Webview): string {
       }
 
       function renderToday(state) {
-        const today = state.usage && state.usage.today ? state.usage.today : {};
-        const total = today.totalTokens || 0;
+        const usage = (state && state.usage) || {};
+        const todayDate = usage.today && usage.today.date ? usage.today.date : '';
+        const selectedDate = usage.selectedDate || todayDate;
+        const isToday = !todayDate || selectedDate === todayDate;
+        const summary = usage.day || usage.today || {};
+        const total = summary.totalTokens || 0;
+        const labelPrefix = isToday ? '今日' : selectedDate + ' ';
+        todayTotalLabel.textContent = isToday ? '今日已用 Token' : selectedDate + ' 已用 Token';
+        todayRequestsLabel.textContent = labelPrefix + '成功请求';
+        todayInputLabel.textContent = labelPrefix + '输入 Token';
+        todayOutputLabel.textContent = labelPrefix + '输出 Token';
         todayTotal.textContent = formatNumber(total);
         todayTotal.title = formatCompact(total) + ' tokens';
-        todayTotalHint.textContent = total > 0 ? formatCompact(total) + ' tokens' : '本机成功响应';
-        todayRequests.textContent = formatNumber(today.requests || 0);
-        const estimated = today.estimatedRequests || 0;
-        todayRequestsHint.textContent = estimated > 0 ? '含 ' + estimated + ' 次估算' : '全部为上游 usage';
-        todayInput.textContent = formatNumber(today.promptTokens || 0);
-        todayInputHint.textContent = '缓存命中 ' + formatNumber(today.cacheHitTokens || 0);
-        todayOutput.textContent = formatNumber(today.completionTokens || 0);
-        todayOutputHint.textContent = '含思考 ' + formatNumber(today.reasoningTokens || 0);
+        todayTotalHint.textContent = total > 0
+          ? formatCompact(total) + ' tokens'
+          : isToday
+            ? '本机成功响应'
+            : '当日暂无成功响应';
+        todayRequests.textContent = formatNumber(summary.requests || 0);
+        const estimated = summary.estimatedRequests || 0;
+        todayRequestsHint.textContent = estimated > 0
+          ? '含 ' + estimated + ' 次估算'
+          : isToday
+            ? '全部为上游 usage'
+            : '当日累计';
+        todayInput.textContent = formatNumber(summary.promptTokens || 0);
+        todayInputHint.textContent = '缓存命中 ' + formatNumber(summary.cacheHitTokens || 0);
+        todayOutput.textContent = formatNumber(summary.completionTokens || 0);
+        todayOutputHint.textContent = '含思考 ' + formatNumber(summary.reasoningTokens || 0);
       }
 
       function renderState(state) {
+        const previousDate =
+          lastState && lastState.usage && lastState.usage.selectedDate
+            ? lastState.usage.selectedDate
+            : undefined;
+        const nextDate = state.usage && state.usage.selectedDate;
+        if (previousDate !== nextDate) {
+          recordsPage = 1;
+        }
         lastState = state;
         switchView(state.view === 'settings' ? 'settings' : 'stats');
         const configured = Boolean(state.baseUrl) && !state.baseUrlError && state.hasApiKey;
@@ -1487,8 +1671,11 @@ function renderConfigPanelHtml(webview: vscode.Webview): string {
         if (configured) {
           renderToday(state);
           renderQuota(state);
+          renderDayBar(state);
+        } else {
+          dayBar.hidden = true;
         }
-        renderRecords(state.usage && state.usage.records);
+        renderRecords(state);
 
         const catalog = state.catalog || { source: 'default', models: [] };
         if (!state.baseUrl) {

@@ -1,3 +1,5 @@
+import * as fs from 'node:fs';
+import * as path from 'node:path';
 import * as vscode from 'vscode';
 import type { ConfigManager } from './config';
 import type { OcgaClient } from './ocga/client';
@@ -8,6 +10,7 @@ import {
   type CompleteRequestResult,
   type StartRequestOptions,
   type TodayUsage,
+  type UsageDayHistory,
   type UsageQuota,
   type UsageRecorder,
   type UsageRequestRecord,
@@ -28,9 +31,17 @@ export interface RefreshQuotaOptions {
   readonly force?: boolean;
 }
 
+export interface UsageServiceOptions {
+  /** `context.globalStorageUri.fsPath` — shared by all VS Code windows. */
+  readonly storagePath: string;
+  readonly legacyState?: vscode.Memento;
+}
+
 const MIN_QUOTA_REFRESH_MS = 15_000;
 const QUOTA_POLL_INTERVAL_MS = 60_000;
 const LIVE_UPDATE_INTERVAL_MS = 150;
+const EXTERNAL_SYNC_DEBOUNCE_MS = 200;
+const EXTERNAL_POLL_INTERVAL_MS = 3_000;
 
 function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -41,40 +52,63 @@ function cloneQuotaState(state: QuotaState): QuotaState {
 }
 
 /**
- * Tracks today's local token usage and the current API key's remaining quota.
- * Quota is fetched from OCGA `GET /v1/usage` and kept in memory; usage stats
- * are persisted as a single "today" snapshot in globalState.
+ * Tracks local token usage shared across VS Code windows and the current API
+ * key's remaining quota. Usage records are appended to per-day files under the
+ * extension's global storage directory (shared by every window for this user)
+ * and external changes are picked up through file watchers plus polling. Quota
+ * is fetched from OCGA `GET /v1/usage` and kept in memory.
  */
 export class UsageService implements UsageRecorder, vscode.Disposable {
   private readonly emitter = new vscode.EventEmitter<void>();
   readonly onDidChange = this.emitter.event;
 
   private readonly store: UsageStore;
+  private readonly watchers: fs.FSWatcher[] = [];
   private quotaState: QuotaState = { status: 'idle' };
   private quotaVersion = 0;
   private inFlight?: Promise<void>;
   private lastQuotaAttempt = 0;
   private liveTimer?: ReturnType<typeof setTimeout>;
+  private externalSyncTimer?: ReturnType<typeof setTimeout>;
   private readonly timer: ReturnType<typeof setInterval>;
+  private readonly externalTimer: ReturnType<typeof setInterval>;
+  private disposed = false;
 
   constructor(
     private readonly config: ConfigManager,
     private readonly client: OcgaClient,
-    state: vscode.Memento,
+    options: UsageServiceOptions,
   ) {
-    this.store = new UsageStore(state);
+    this.store = new UsageStore({
+      directory: path.join(options.storagePath, 'usage'),
+      ...(options.legacyState ? { legacyState: options.legacyState } : {}),
+    });
     this.timer = setInterval(() => {
       void this.refreshQuota();
     }, QUOTA_POLL_INTERVAL_MS);
     (this.timer as { unref?: () => void }).unref?.();
+    this.externalTimer = setInterval(() => {
+      this.syncExternalChanges();
+    }, EXTERNAL_POLL_INTERVAL_MS);
+    (this.externalTimer as { unref?: () => void }).unref?.();
+    this.watchDirectory(this.store.getDaysDirectory());
+    this.watchDirectory(this.store.getActiveDirectory());
   }
 
   getToday(): TodayUsage {
     return cloneTodayUsage(this.store.getToday());
   }
 
-  getRecords(): UsageRequestRecord[] {
-    return this.store.getRecords();
+  getRecords(date?: string): UsageRequestRecord[] {
+    return this.store.getRecords(date);
+  }
+
+  getDates(): string[] {
+    return this.store.getDates();
+  }
+
+  getDayHistory(date: string): UsageDayHistory {
+    return this.store.getDayHistory(date);
   }
 
   getQuotaState(): QuotaState {
@@ -137,9 +171,64 @@ export class UsageService implements UsageRecorder, vscode.Disposable {
   }
 
   dispose(): void {
+    if (this.disposed) {
+      return;
+    }
+    this.disposed = true;
     clearInterval(this.timer);
+    clearInterval(this.externalTimer);
     this.clearPendingLive();
+    if (this.externalSyncTimer) {
+      clearTimeout(this.externalSyncTimer);
+      this.externalSyncTimer = undefined;
+    }
+    for (const watcher of this.watchers.splice(0)) {
+      try {
+        watcher.close();
+      } catch {
+        // Ignore watcher close failures.
+      }
+    }
+    this.store.dispose();
     this.emitter.dispose();
+  }
+
+  private watchDirectory(directory: string): void {
+    try {
+      const watcher = fs.watch(directory, { persistent: false }, () => {
+        this.scheduleExternalSync();
+      });
+      watcher.on('error', () => {
+        try {
+          watcher.close();
+        } catch {
+          // Ignore watcher close failures.
+        }
+      });
+      this.watchers.push(watcher);
+    } catch {
+      // Polling below still keeps windows in sync when watching is unavailable.
+    }
+  }
+
+  private scheduleExternalSync(): void {
+    if (this.disposed || this.externalSyncTimer) {
+      return;
+    }
+    this.externalSyncTimer = setTimeout(() => {
+      this.externalSyncTimer = undefined;
+      this.syncExternalChanges();
+    }, EXTERNAL_SYNC_DEBOUNCE_MS);
+    (this.externalSyncTimer as { unref?: () => void }).unref?.();
+  }
+
+  private syncExternalChanges(): void {
+    if (this.disposed) {
+      return;
+    }
+    if (this.store.refreshFromDisk()) {
+      this.emitter.fire();
+    }
   }
 
   private scheduleLiveChange(): void {

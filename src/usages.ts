@@ -1,3 +1,6 @@
+import { randomBytes } from 'node:crypto';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
 import type { Memento } from 'vscode';
 import { OcgaParseError } from './ocga/errors';
 
@@ -339,9 +342,18 @@ function restoreTodayUsage(raw: unknown, date: string): TodayUsage {
   };
 }
 
-const TODAY_USAGE_KEY = 'ocga.usages.today.v1';
-const RECORDS_STATE_KEY = 'ocga.usages.records.v1';
+const LEGACY_TODAY_USAGE_KEY = 'ocga.usages.today.v1';
+const LEGACY_RECORDS_STATE_KEY = 'ocga.usages.records.v1';
+const LEGACY_HISTORY_STATE_KEY = 'ocga.usages.history.v1';
+const DAY_STATE_PREFIX = 'ocga.usages.day.v1.';
+const DAY_FILE_PATTERN = /^(\d{4}-\d{2}-\d{2})\.jsonl$/;
 const MAX_STORED_REQUEST_RECORDS = 500;
+const MAX_HISTORY_DAYS = 60;
+const DATE_KEY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
+const ACTIVE_FLUSH_MS = 250;
+const ACTIVE_HEARTBEAT_MS = 30_000;
+const ACTIVE_STALE_MS = 120_000;
+const ACTIVE_FILE_MAX_AGE_MS = 2 * 24 * 60 * 60 * 1000;
 
 function cloneRequestRecord(record: UsageRequestRecord): UsageRequestRecord {
   return { ...record };
@@ -352,12 +364,20 @@ function withTiming(record: UsageRequestRecord, nowMs: number): UsageRequestReco
   const end = record.finishedAt ?? nowMs;
   const ttftMs =
     firstChunkAt !== undefined ? Math.max(0, firstChunkAt - record.startedAt) : undefined;
-  const hasTiming = firstChunkAt !== undefined || record.finishedAt !== undefined;
-  const durationMs = hasTiming
-    ? Math.max(0, end - (firstChunkAt ?? record.startedAt))
-    : undefined;
+  let durationMs: number | undefined;
+  if (firstChunkAt !== undefined) {
+    durationMs = Math.max(0, end - firstChunkAt);
+  } else if (record.finishedAt !== undefined) {
+    durationMs = Math.max(0, record.finishedAt - record.startedAt);
+  } else if (record.status === 'streaming') {
+    // While waiting for the first chunk, report elapsed wait time.
+    durationMs = Math.max(0, nowMs - record.startedAt);
+  }
   const outputSpeed =
-    durationMs !== undefined && durationMs > 0 && record.completionTokens > 0
+    firstChunkAt !== undefined &&
+    durationMs !== undefined &&
+    durationMs > 0 &&
+    record.completionTokens > 0
       ? record.completionTokens / (durationMs / 1000)
       : undefined;
 
@@ -381,7 +401,7 @@ function withTiming(record: UsageRequestRecord, nowMs: number): UsageRequestReco
   };
 }
 
-function restoreRequestRecord(value: unknown): UsageRequestRecord | undefined {
+function restoreTerminalRecord(value: unknown): UsageRequestRecord | undefined {
   if (!isRecord(value) || typeof value.id !== 'string' || !value.id) {
     return undefined;
   }
@@ -426,55 +446,509 @@ function restoreRequestRecord(value: unknown): UsageRequestRecord | undefined {
   };
 }
 
+function restoreStreamingRecord(value: unknown): UsageRequestRecord | undefined {
+  if (!isRecord(value) || typeof value.id !== 'string' || !value.id) {
+    return undefined;
+  }
+  if (typeof value.model !== 'string' || !value.model) {
+    return undefined;
+  }
+  if (value.status !== 'streaming') {
+    return undefined;
+  }
+  const startedAt = finiteNumber(value.startedAt);
+  if (startedAt === undefined) {
+    return undefined;
+  }
+  const firstChunkAt = finiteNumber(value.firstChunkAt);
+  const promptTokens = numericField(value, 'promptTokens');
+  const completionTokens = numericField(value, 'completionTokens');
+  const totalTokens = numericField(value, 'totalTokens') || promptTokens + completionTokens;
+  return {
+    id: value.id,
+    model: value.model,
+    startedAt: Math.max(0, startedAt),
+    ...(firstChunkAt !== undefined ? { firstChunkAt: Math.max(0, firstChunkAt) } : {}),
+    status: 'streaming',
+    promptTokens,
+    completionTokens,
+    cacheHitTokens: numericField(value, 'cacheHitTokens'),
+    reasoningTokens: numericField(value, 'reasoningTokens'),
+    totalTokens,
+    estimated: value.estimated !== false,
+  };
+}
+
 function restoreRequestRecords(raw: unknown, date: string): UsageRequestRecord[] {
   if (!isRecord(raw) || raw.date !== date || !Array.isArray(raw.records)) {
     return [];
   }
   return raw.records
-    .map(restoreRequestRecord)
+    .map(restoreTerminalRecord)
     .filter((record): record is UsageRequestRecord => record !== undefined)
     .slice(0, MAX_STORED_REQUEST_RECORDS);
 }
 
-export class UsageStore implements UsageRecorder {
-  private today: TodayUsage;
-  private records: UsageRequestRecord[];
-  private readonly live = new Map<string, UsageRequestRecord>();
-  private requestSeq = 0;
+export interface UsageDayHistory {
+  readonly date: string;
+  readonly summary: TodayUsage;
+  readonly records: readonly UsageRequestRecord[];
+}
 
-  constructor(
-    private readonly state: Memento,
-    private readonly now: () => Date = () => new Date(),
-  ) {
-    const todayDate = localDateString(now());
-    this.today = restoreTodayUsage(state.get<unknown>(TODAY_USAGE_KEY), todayDate);
-    this.records = restoreRequestRecords(state.get<unknown>(RECORDS_STATE_KEY), todayDate);
+interface HistoryEntry {
+  readonly summary: TodayUsage;
+  readonly records: UsageRequestRecord[];
+}
+
+function restoreDayEntry(raw: unknown, date: string): HistoryEntry | undefined {
+  if (!isRecord(raw) || raw.date !== date) {
+    return undefined;
+  }
+  const summary = restoreTodayUsage(raw.summary, date);
+  const records = Array.isArray(raw.records)
+    ? raw.records
+        .map(restoreTerminalRecord)
+        .filter((record): record is UsageRequestRecord => record !== undefined)
+        .slice(0, MAX_STORED_REQUEST_RECORDS)
+    : [];
+  if (summary.requests === 0 && records.length === 0) {
+    return undefined;
+  }
+  return { summary, records };
+}
+
+function restoreHistory(raw: unknown): Map<string, HistoryEntry> {
+  const history = new Map<string, HistoryEntry>();
+  if (!isRecord(raw) || !isRecord(raw.days)) {
+    return history;
+  }
+  for (const [date, value] of Object.entries(raw.days)) {
+    if (!DATE_KEY_PATTERN.test(date) || !isRecord(value)) {
+      continue;
+    }
+    const summary = restoreTodayUsage(value.summary, date);
+    const records = Array.isArray(value.records)
+      ? value.records
+          .map(restoreTerminalRecord)
+          .filter((record): record is UsageRequestRecord => record !== undefined)
+          .slice(0, MAX_STORED_REQUEST_RECORDS)
+      : [];
+    history.set(date, { summary, records });
+  }
+  return history;
+}
+
+function sortRecordsNewestFirst(records: UsageRequestRecord[]): UsageRequestRecord[] {
+  return records.sort((a, b) => b.startedAt - a.startedAt);
+}
+
+interface UsageAggregate {
+  readonly requests: number;
+  readonly promptTokens: number;
+  readonly completionTokens: number;
+  readonly cacheHitTokens: number;
+  readonly reasoningTokens: number;
+  readonly totalTokens: number;
+  readonly estimatedRequests: number;
+}
+
+function emptyAggregate(): UsageAggregate {
+  return {
+    requests: 0,
+    promptTokens: 0,
+    completionTokens: 0,
+    cacheHitTokens: 0,
+    reasoningTokens: 0,
+    totalTokens: 0,
+    estimatedRequests: 0,
+  };
+}
+
+function addAggregates(left: UsageAggregate, right: UsageAggregate): UsageAggregate {
+  return {
+    requests: left.requests + right.requests,
+    promptTokens: left.promptTokens + right.promptTokens,
+    completionTokens: left.completionTokens + right.completionTokens,
+    cacheHitTokens: left.cacheHitTokens + right.cacheHitTokens,
+    reasoningTokens: left.reasoningTokens + right.reasoningTokens,
+    totalTokens: left.totalTokens + right.totalTokens,
+    estimatedRequests: left.estimatedRequests + right.estimatedRequests,
+  };
+}
+
+function subtractAggregates(base: UsageAggregate, delta: UsageAggregate): UsageAggregate {
+  return {
+    requests: Math.max(0, base.requests - delta.requests),
+    promptTokens: Math.max(0, base.promptTokens - delta.promptTokens),
+    completionTokens: Math.max(0, base.completionTokens - delta.completionTokens),
+    cacheHitTokens: Math.max(0, base.cacheHitTokens - delta.cacheHitTokens),
+    reasoningTokens: Math.max(0, base.reasoningTokens - delta.reasoningTokens),
+    totalTokens: Math.max(0, base.totalTokens - delta.totalTokens),
+    estimatedRequests: Math.max(0, base.estimatedRequests - delta.estimatedRequests),
+  };
+}
+
+function hasAggregate(aggregate: UsageAggregate): boolean {
+  return (
+    aggregate.requests > 0 ||
+    aggregate.promptTokens > 0 ||
+    aggregate.completionTokens > 0 ||
+    aggregate.cacheHitTokens > 0 ||
+    aggregate.reasoningTokens > 0 ||
+    aggregate.totalTokens > 0 ||
+    aggregate.estimatedRequests > 0
+  );
+}
+
+function aggregateFromRecord(record: UsageRequestRecord): UsageAggregate {
+  return {
+    requests: 1,
+    promptTokens: record.promptTokens,
+    completionTokens: record.completionTokens,
+    cacheHitTokens: record.cacheHitTokens,
+    reasoningTokens: record.reasoningTokens,
+    totalTokens: record.totalTokens,
+    estimatedRequests: record.estimated ? 1 : 0,
+  };
+}
+
+function aggregateFromModelUsage(model: ModelUsage): UsageAggregate {
+  return {
+    requests: model.requests,
+    promptTokens: model.promptTokens,
+    completionTokens: model.completionTokens,
+    cacheHitTokens: model.cacheHitTokens,
+    reasoningTokens: model.reasoningTokens,
+    totalTokens: model.totalTokens,
+    estimatedRequests: model.estimatedRequests,
+  };
+}
+
+function aggregateFromSummary(summary: TodayUsage): UsageAggregate {
+  return {
+    requests: summary.requests,
+    promptTokens: summary.promptTokens,
+    completionTokens: summary.completionTokens,
+    cacheHitTokens: summary.cacheHitTokens,
+    reasoningTokens: summary.reasoningTokens,
+    totalTokens: summary.totalTokens,
+    estimatedRequests: summary.estimatedRequests,
+  };
+}
+
+function addAggregateToSummary(
+  summary: TodayUsage,
+  model: string,
+  aggregate: UsageAggregate,
+): TodayUsage {
+  if (!model) {
+    model = '未知模型';
+  }
+  const index = summary.models.findIndex((entry) => entry.model === model);
+  const previous = index >= 0 ? summary.models[index]! : emptyModelUsage(model);
+  const nextModel: ModelUsage = {
+    model,
+    requests: previous.requests + aggregate.requests,
+    promptTokens: previous.promptTokens + aggregate.promptTokens,
+    completionTokens: previous.completionTokens + aggregate.completionTokens,
+    cacheHitTokens: previous.cacheHitTokens + aggregate.cacheHitTokens,
+    reasoningTokens: previous.reasoningTokens + aggregate.reasoningTokens,
+    totalTokens: previous.totalTokens + aggregate.totalTokens,
+    estimatedRequests: previous.estimatedRequests + aggregate.estimatedRequests,
+  };
+  const models = [...summary.models];
+  if (index >= 0) {
+    models[index] = nextModel;
+  } else {
+    models.push(nextModel);
+  }
+  return {
+    date: summary.date,
+    promptTokens: summary.promptTokens + aggregate.promptTokens,
+    completionTokens: summary.completionTokens + aggregate.completionTokens,
+    cacheHitTokens: summary.cacheHitTokens + aggregate.cacheHitTokens,
+    reasoningTokens: summary.reasoningTokens + aggregate.reasoningTokens,
+    totalTokens: summary.totalTokens + aggregate.totalTokens,
+    requests: summary.requests + aggregate.requests,
+    estimatedRequests: summary.estimatedRequests + aggregate.estimatedRequests,
+    models,
+  };
+}
+
+interface DayBucket {
+  readonly date: string;
+  summary: TodayUsage;
+  readonly records: Map<string, UsageRequestRecord>;
+  readonly usageIds: Set<string>;
+  mtimeMs: number;
+  size: number;
+}
+
+function createDayBucket(date: string): DayBucket {
+  return {
+    date,
+    summary: emptyToday(date),
+    records: new Map(),
+    usageIds: new Set(),
+    mtimeMs: -1,
+    size: -1,
+  };
+}
+
+function applyRecordToBucket(bucket: DayBucket, value: unknown): void {
+  const record = restoreTerminalRecord(value);
+  if (!record || bucket.records.has(record.id)) {
+    return;
+  }
+  bucket.records.set(record.id, record);
+  if (record.status === 'completed') {
+    bucket.summary = addAggregateToSummary(bucket.summary, record.model, aggregateFromRecord(record));
+  }
+}
+
+function applyUsageLineToBucket(bucket: DayBucket, value: AnyRecord): void {
+  const id = typeof value.id === 'string' && value.id ? value.id : undefined;
+  if (id) {
+    if (bucket.usageIds.has(id)) {
+      return;
+    }
+    bucket.usageIds.add(id);
+  }
+  const model = typeof value.model === 'string' && value.model ? value.model : '未知模型';
+  const aggregate: UsageAggregate = {
+    requests: Math.max(0, Math.round(nonNegativeNumber(value.requests) ?? 0)),
+    promptTokens: numericField(value, 'promptTokens'),
+    completionTokens: numericField(value, 'completionTokens'),
+    cacheHitTokens: numericField(value, 'cacheHitTokens'),
+    reasoningTokens: numericField(value, 'reasoningTokens'),
+    totalTokens: numericField(value, 'totalTokens'),
+    estimatedRequests: numericField(value, 'estimatedRequests'),
+  };
+  if (!hasAggregate(aggregate)) {
+    return;
+  }
+  bucket.summary = addAggregateToSummary(bucket.summary, model, aggregate);
+}
+
+function parseDayContent(date: string, content: string): DayBucket {
+  const bucket = createDayBucket(date);
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) {
+      continue;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line) as unknown;
+    } catch {
+      continue;
+    }
+    if (!isRecord(parsed)) {
+      continue;
+    }
+    if (parsed.kind === 'usage') {
+      applyUsageLineToBucket(bucket, parsed);
+    } else {
+      applyRecordToBucket(bucket, parsed);
+    }
+  }
+  return bucket;
+}
+
+interface ActiveFileCacheEntry {
+  readonly mtimeMs: number;
+  readonly size: number;
+  readonly updatedAt: number;
+  readonly records: readonly UsageRequestRecord[];
+}
+
+function sameActiveRecords(
+  left: ReadonlyMap<string, UsageRequestRecord>,
+  right: ReadonlyMap<string, UsageRequestRecord>,
+): boolean {
+  if (left.size !== right.size) {
+    return false;
+  }
+  for (const [id, record] of right) {
+    const previous = left.get(id);
+    if (!previous || JSON.stringify(previous) !== JSON.stringify(record)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export interface UsageStoreOptions {
+  /** Directory shared by every VS Code window for this user. */
+  readonly directory: string;
+  readonly legacyState?: Memento;
+  readonly now?: () => Date;
+  readonly instanceId?: string;
+}
+
+/**
+ * File-backed usage store shared by all VS Code windows.
+ *
+ * Completed requests are appended to per-day JSONL logs under the extension's
+ * global storage directory so multiple windows never overwrite each other's
+ * snapshots (the same approach GCMP uses for its usage logs). Streaming
+ * requests are published through per-instance active snapshot files so other
+ * windows can render live "waiting / outputting" rows; stale snapshots are
+ * ignored. Older `globalState` snapshots are migrated once and removed.
+ */
+export class UsageStore implements UsageRecorder {
+  private readonly daysDir: string;
+  private readonly activeDir: string;
+  private readonly instanceId: string;
+  private readonly ownActiveFile: string;
+  private readonly now: () => Date;
+  private readonly legacyState?: Memento;
+  private readonly days = new Map<string, DayBucket>();
+  private readonly live = new Map<string, UsageRequestRecord>();
+  private readonly remoteActive = new Map<string, UsageRequestRecord>();
+  private readonly activeCache = new Map<string, ActiveFileCacheEntry>();
+  private activeTimer?: ReturnType<typeof setTimeout>;
+  private heartbeatTimer?: ReturnType<typeof setInterval>;
+  private lastPruneDate?: string;
+  private disposed = false;
+
+  constructor(options: UsageStoreOptions) {
+    this.now = options.now ?? (() => new Date());
+    this.legacyState = options.legacyState;
+    this.instanceId = options.instanceId ?? randomBytes(6).toString('hex');
+    this.daysDir = path.join(options.directory, 'days');
+    this.activeDir = path.join(options.directory, 'active');
+    this.ownActiveFile = path.join(this.activeDir, `${this.instanceId}.json`);
+    this.ensureDirectories();
+    this.refreshDays();
+    this.migrateLegacy();
+    this.pruneExpiredDays(true);
+    this.refreshActive();
+  }
+
+  getDaysDirectory(): string {
+    return this.daysDir;
+  }
+
+  getActiveDirectory(): string {
+    return this.activeDir;
+  }
+
+  dispose(): void {
+    if (this.disposed) {
+      return;
+    }
+    this.disposed = true;
+    if (this.activeTimer) {
+      clearTimeout(this.activeTimer);
+      this.activeTimer = undefined;
+    }
+    this.stopHeartbeat();
+    try {
+      fs.unlinkSync(this.ownActiveFile);
+    } catch {
+      // Ignore missing active snapshot files.
+    }
+    this.live.clear();
+  }
+
+  /** Re-scans shared files and reports whether another window changed them. */
+  refreshFromDisk(): boolean {
+    if (this.disposed) {
+      return false;
+    }
+    const daysChanged = this.refreshDays();
+    this.pruneExpiredDays(false);
+    const activeChanged = this.refreshActive();
+    return daysChanged || activeChanged;
   }
 
   getToday(): TodayUsage {
-    this.ensureToday();
-    return cloneTodayUsage(this.today);
+    const date = localDateString(this.now());
+    this.refreshDays();
+    this.pruneExpiredDays(false);
+    const bucket = this.days.get(date);
+    return bucket ? cloneTodayUsage(bucket.summary) : emptyToday(date);
   }
 
   /**
-   * Returns today's request records newest first, including requests that are
-   * still streaming (derived timing freshly computed on read).
+   * Returns request records newest first. Today's records include live
+   * streaming requests from this and other windows; persisted records win when
+   * a request has just finished.
    */
-  getRecords(): UsageRequestRecord[] {
-    this.ensureToday();
-    const nowMs = this.now().getTime();
-    const live = [...this.live.values()].map((record) =>
-      cloneRequestRecord(withTiming(record, nowMs)),
-    );
-    const all = [...live, ...this.records.map(cloneRequestRecord)];
-    return all.sort((a, b) => b.startedAt - a.startedAt);
+  getRecords(date?: string): UsageRequestRecord[] {
+    const nowDate = this.now();
+    const todayDate = localDateString(nowDate);
+    const targetDate = date ?? todayDate;
+    this.refreshDays();
+    this.pruneExpiredDays(false);
+    const bucket = this.days.get(targetDate);
+    const persisted = bucket
+      ? [...bucket.records.values()].map(cloneRequestRecord)
+      : [];
+    if (targetDate !== todayDate) {
+      return sortRecordsNewestFirst(persisted).slice(0, MAX_STORED_REQUEST_RECORDS);
+    }
+    this.refreshActive();
+    const nowMs = nowDate.getTime();
+    const merged = new Map<string, UsageRequestRecord>();
+    for (const record of [...this.live.values(), ...this.remoteActive.values()]) {
+      merged.set(record.id, cloneRequestRecord(withTiming(record, nowMs)));
+    }
+    for (const record of persisted) {
+      merged.set(record.id, record);
+    }
+    return sortRecordsNewestFirst([...merged.values()]).slice(0, MAX_STORED_REQUEST_RECORDS);
+  }
+
+  /** Returns the list of dates that have usage or request records, newest first. */
+  getDates(): string[] {
+    const todayDate = localDateString(this.now());
+    this.refreshDays();
+    this.pruneExpiredDays(false);
+    const dates = new Set<string>([todayDate]);
+    for (const [date, bucket] of this.days) {
+      if (
+        bucket.summary.requests > 0 ||
+        bucket.summary.totalTokens > 0 ||
+        bucket.records.size > 0
+      ) {
+        dates.add(date);
+      }
+    }
+    return [...dates].sort((a, b) => (a < b ? 1 : a > b ? -1 : 0));
+  }
+
+  /** Returns the summary and request records for any local date. */
+  getDayHistory(date: string): UsageDayHistory {
+    const todayDate = localDateString(this.now());
+    this.refreshDays();
+    this.pruneExpiredDays(false);
+    if (date === todayDate) {
+      const bucket = this.days.get(todayDate);
+      return {
+        date: todayDate,
+        summary: bucket ? cloneTodayUsage(bucket.summary) : emptyToday(todayDate),
+        records: this.getRecords(),
+      };
+    }
+    const bucket = this.days.get(date);
+    return {
+      date,
+      summary: bucket ? cloneTodayUsage(bucket.summary) : emptyToday(date),
+      records: bucket
+        ? sortRecordsNewestFirst([...bucket.records.values()].map(cloneRequestRecord)).slice(
+            0,
+            MAX_STORED_REQUEST_RECORDS,
+          )
+        : [],
+    };
   }
 
   startRequest(model: string, options: StartRequestOptions = {}): string {
-    this.ensureToday();
     const startedAt = this.now().getTime();
     const promptTokens = Math.max(0, Math.round(options.promptTokensEstimate ?? 0));
-    const id = `req_${startedAt.toString(36)}_${(++this.requestSeq).toString(36)}`;
+    const id = `req_${startedAt.toString(36)}_${this.instanceId.slice(0, 4)}_${randomBytes(3).toString('hex')}`;
     const record: UsageRequestRecord = {
       id,
       model,
@@ -488,6 +962,8 @@ export class UsageStore implements UsageRecorder {
       estimated: true,
     };
     this.live.set(id, record);
+    this.flushOwnActiveNow();
+    this.ensureHeartbeat();
     return id;
   }
 
@@ -496,10 +972,9 @@ export class UsageStore implements UsageRecorder {
     if (!current) {
       return;
     }
-    const nowMs = this.now().getTime();
     let next: UsageRequestRecord = current;
     if (update.firstChunk && next.firstChunkAt === undefined) {
-      next = { ...next, firstChunkAt: nowMs };
+      next = { ...next, firstChunkAt: this.now().getTime() };
     }
     if (
       typeof update.completionTokens === 'number' &&
@@ -517,11 +992,11 @@ export class UsageStore implements UsageRecorder {
     if (next === current) {
       return;
     }
-    this.live.set(id, withTiming(next, nowMs));
+    this.live.set(id, next);
+    this.scheduleActiveFlush();
   }
 
   completeRequest(id: string, result?: CompleteRequestResult): void {
-    this.ensureToday();
     const current = this.live.get(id);
     if (!current) {
       return;
@@ -561,17 +1036,15 @@ export class UsageStore implements UsageRecorder {
       finishedAt,
     );
 
-    this.appendRecord(finalized);
-    this.applyUsage(
-      current.model,
-      { promptTokens, completionTokens, cacheHitTokens, reasoningTokens, totalTokens },
-      estimated,
-    );
-    this.persist();
+    const date = localDateString(new Date(finishedAt));
+    this.appendLinesToFile(date, [JSON.stringify({ kind: 'record', ...finalized })]);
+    this.flushOwnActiveNow();
+    if (this.live.size === 0) {
+      this.stopHeartbeat();
+    }
   }
 
   failRequest(id: string, status: UsageTerminalStatus, error?: string): void {
-    this.ensureToday();
     const current = this.live.get(id);
     if (!current) {
       return;
@@ -587,88 +1060,465 @@ export class UsageStore implements UsageRecorder {
       },
       finishedAt,
     );
-    this.appendRecord(finalized);
-    this.persistRecords();
+    const date = localDateString(new Date(finishedAt));
+    this.appendLinesToFile(date, [JSON.stringify({ kind: 'record', ...finalized })]);
+    this.flushOwnActiveNow();
+    if (this.live.size === 0) {
+      this.stopHeartbeat();
+    }
   }
 
   /**
-   * Aggregates a completed request without adding a detailed record. Kept for
-   * direct aggregation use and tests.
+   * Appends an aggregate usage entry without a detailed request record. Kept
+   * for direct aggregation use and tests.
    */
   recordUsage(model: string, usage: TokenUsage, estimated = false): void {
-    this.ensureToday();
-    this.applyUsage(model, usage, estimated);
-    void this.state.update(TODAY_USAGE_KEY, this.today);
-  }
-
-  private applyUsage(model: string, usage: TokenUsage, estimated: boolean): void {
-    const promptTokens = Math.max(0, Math.round(usage.promptTokens));
-    const completionTokens = Math.max(0, Math.round(usage.completionTokens));
-    const cacheHitTokens = Math.max(0, Math.round(usage.cacheHitTokens ?? 0));
-    const reasoningTokens = Math.max(0, Math.round(usage.reasoningTokens ?? 0));
-    const totalTokens = Math.max(0, Math.round(usage.totalTokens));
-    const estimatedCount = estimated ? 1 : 0;
-
-    const index = this.today.models.findIndex((entry) => entry.model === model);
-    const previous = index >= 0 ? this.today.models[index]! : emptyModelUsage(model);
-    const nextModel: ModelUsage = {
+    const nowDate = this.now();
+    const date = localDateString(nowDate);
+    const line = {
+      kind: 'usage',
+      id: `usage_${nowDate.getTime().toString(36)}_${randomBytes(3).toString('hex')}`,
       model,
-      requests: previous.requests + 1,
-      promptTokens: previous.promptTokens + promptTokens,
-      completionTokens: previous.completionTokens + completionTokens,
-      cacheHitTokens: previous.cacheHitTokens + cacheHitTokens,
-      reasoningTokens: previous.reasoningTokens + reasoningTokens,
-      totalTokens: previous.totalTokens + totalTokens,
-      estimatedRequests: previous.estimatedRequests + estimatedCount,
+      requests: 1,
+      promptTokens: Math.max(0, Math.round(usage.promptTokens)),
+      completionTokens: Math.max(0, Math.round(usage.completionTokens)),
+      cacheHitTokens: Math.max(0, Math.round(usage.cacheHitTokens ?? 0)),
+      reasoningTokens: Math.max(0, Math.round(usage.reasoningTokens ?? 0)),
+      totalTokens: Math.max(0, Math.round(usage.totalTokens)),
+      estimatedRequests: estimated ? 1 : 0,
     };
-
-    const models = [...this.today.models];
-    if (index >= 0) {
-      models[index] = nextModel;
-    } else {
-      models.push(nextModel);
-    }
-
-    this.today = {
-      date: this.today.date,
-      promptTokens: this.today.promptTokens + promptTokens,
-      completionTokens: this.today.completionTokens + completionTokens,
-      cacheHitTokens: this.today.cacheHitTokens + cacheHitTokens,
-      reasoningTokens: this.today.reasoningTokens + reasoningTokens,
-      totalTokens: this.today.totalTokens + totalTokens,
-      requests: this.today.requests + 1,
-      estimatedRequests: this.today.estimatedRequests + estimatedCount,
-      models,
-    };
+    this.appendLinesToFile(date, [JSON.stringify(line)]);
   }
 
-  private appendRecord(record: UsageRequestRecord): void {
-    this.records = [cloneRequestRecord(record), ...this.records].slice(
-      0,
-      MAX_STORED_REQUEST_RECORDS,
+  private ensureDirectories(): void {
+    try {
+      fs.mkdirSync(this.daysDir, { recursive: true });
+    } catch {
+      // Storage errors are tolerated; reads/writes below fail soft.
+    }
+    try {
+      fs.mkdirSync(this.activeDir, { recursive: true });
+    } catch {
+      // Storage errors are tolerated.
+    }
+  }
+
+  private dayFilePath(date: string): string {
+    return path.join(this.daysDir, `${date}.jsonl`);
+  }
+
+  private refreshDays(): boolean {
+    let changed = false;
+    let names: string[] = [];
+    try {
+      names = fs.readdirSync(this.daysDir);
+    } catch {
+      names = [];
+    }
+    const seen = new Set<string>();
+    for (const name of names) {
+      const match = DAY_FILE_PATTERN.exec(name);
+      if (!match) {
+        continue;
+      }
+      const date = match[1]!;
+      if (!DATE_KEY_PATTERN.test(date)) {
+        continue;
+      }
+      const full = path.join(this.daysDir, name);
+      let stat: fs.Stats;
+      try {
+        stat = fs.statSync(full);
+      } catch {
+        continue;
+      }
+      seen.add(date);
+      const cached = this.days.get(date);
+      if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+        continue;
+      }
+      let content: string;
+      try {
+        content = fs.readFileSync(full, 'utf8');
+      } catch {
+        continue;
+      }
+      const bucket = parseDayContent(date, content);
+      bucket.mtimeMs = stat.mtimeMs;
+      bucket.size = stat.size;
+      this.days.set(date, bucket);
+      changed = true;
+    }
+    for (const date of [...this.days.keys()]) {
+      if (!seen.has(date)) {
+        this.days.delete(date);
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  private refreshActive(): boolean {
+    let changed = false;
+    let names: string[] = [];
+    try {
+      names = fs.readdirSync(this.activeDir);
+    } catch {
+      names = [];
+    }
+    const nowMs = this.now().getTime();
+    const seen = new Set<string>();
+    const remote = new Map<string, UsageRequestRecord>();
+    for (const name of names) {
+      if (!name.endsWith('.json')) {
+        continue;
+      }
+      const full = path.join(this.activeDir, name);
+      if (full === this.ownActiveFile) {
+        continue;
+      }
+      seen.add(name);
+      let stat: fs.Stats;
+      try {
+        stat = fs.statSync(full);
+      } catch {
+        continue;
+      }
+      let cached = this.activeCache.get(name);
+      if (!cached || cached.mtimeMs !== stat.mtimeMs || cached.size !== stat.size) {
+        let content: string;
+        try {
+          content = fs.readFileSync(full, 'utf8');
+        } catch {
+          continue;
+        }
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(content) as unknown;
+        } catch {
+          continue;
+        }
+        if (!isRecord(parsed)) {
+          continue;
+        }
+        const updatedAt = finiteNumber(parsed.updatedAt) ?? stat.mtimeMs;
+        const records: UsageRequestRecord[] = [];
+        if (Array.isArray(parsed.records)) {
+          for (const value of parsed.records) {
+            const record = restoreStreamingRecord(value);
+            if (record) {
+              records.push(record);
+            }
+          }
+        }
+        cached = { mtimeMs: stat.mtimeMs, size: stat.size, updatedAt, records };
+        this.activeCache.set(name, cached);
+        changed = true;
+      }
+      if (!cached || nowMs - cached.updatedAt > ACTIVE_STALE_MS) {
+        continue;
+      }
+      for (const record of cached.records) {
+        remote.set(record.id, record);
+      }
+    }
+    for (const name of [...this.activeCache.keys()]) {
+      if (!seen.has(name)) {
+        this.activeCache.delete(name);
+        changed = true;
+      }
+    }
+    if (!sameActiveRecords(this.remoteActive, remote)) {
+      this.remoteActive.clear();
+      for (const [id, record] of remote) {
+        this.remoteActive.set(id, record);
+      }
+      changed = true;
+    }
+    return changed;
+  }
+
+  private appendLinesToFile(date: string, lines: readonly string[]): void {
+    if (lines.length === 0) {
+      return;
+    }
+    try {
+      fs.mkdirSync(this.daysDir, { recursive: true });
+      fs.appendFileSync(this.dayFilePath(date), `${lines.join('\n')}\n`, 'utf8');
+    } catch {
+      // Ignore storage failures; the next read simply won't see the line.
+    }
+    this.days.delete(date);
+  }
+
+  private pruneExpiredDays(force: boolean): void {
+    const nowDate = this.now();
+    const todayDate = localDateString(nowDate);
+    if (!force && this.lastPruneDate === todayDate) {
+      return;
+    }
+    this.lastPruneDate = todayDate;
+    const cutoff = new Date(nowDate);
+    cutoff.setDate(cutoff.getDate() - (MAX_HISTORY_DAYS - 1));
+    const cutoffDate = localDateString(cutoff);
+    for (const date of [...this.days.keys()]) {
+      if (date < cutoffDate) {
+        this.days.delete(date);
+        try {
+          fs.unlinkSync(this.dayFilePath(date));
+        } catch {
+          // File may already be gone.
+        }
+      }
+    }
+    try {
+      for (const name of fs.readdirSync(this.activeDir)) {
+        const full = path.join(this.activeDir, name);
+        if (full === this.ownActiveFile) {
+          continue;
+        }
+        try {
+          const stat = fs.statSync(full);
+          if (Date.now() - stat.mtimeMs > ACTIVE_FILE_MAX_AGE_MS) {
+            fs.unlinkSync(full);
+            this.activeCache.delete(name);
+          }
+        } catch {
+          // Ignore files removed concurrently.
+        }
+      }
+    } catch {
+      // Ignore missing active directory.
+    }
+  }
+
+  private scheduleActiveFlush(): void {
+    if (this.disposed || this.activeTimer) {
+      return;
+    }
+    this.activeTimer = setTimeout(() => {
+      this.activeTimer = undefined;
+      this.writeOwnActive();
+    }, ACTIVE_FLUSH_MS);
+    (this.activeTimer as { unref?: () => void }).unref?.();
+  }
+
+  private flushOwnActiveNow(): void {
+    if (this.activeTimer) {
+      clearTimeout(this.activeTimer);
+      this.activeTimer = undefined;
+    }
+    this.writeOwnActive();
+  }
+
+  private writeOwnActive(): void {
+    if (this.disposed) {
+      return;
+    }
+    try {
+      if (this.live.size === 0) {
+        try {
+          fs.unlinkSync(this.ownActiveFile);
+        } catch {
+          // Already removed.
+        }
+        return;
+      }
+      fs.mkdirSync(this.activeDir, { recursive: true });
+      const nowMs = this.now().getTime();
+      const snapshot = {
+        instanceId: this.instanceId,
+        updatedAt: nowMs,
+        records: [...this.live.values()].map((record) => withTiming(record, nowMs)),
+      };
+      const tempFile = `${this.ownActiveFile}.${process.pid}.tmp`;
+      fs.writeFileSync(tempFile, JSON.stringify(snapshot), 'utf8');
+      fs.renameSync(tempFile, this.ownActiveFile);
+    } catch {
+      // Active snapshots are best-effort; local live records still render.
+    }
+  }
+
+  private ensureHeartbeat(): void {
+    if (this.heartbeatTimer || this.disposed) {
+      return;
+    }
+    this.heartbeatTimer = setInterval(() => {
+      if (this.live.size === 0) {
+        this.stopHeartbeat();
+        return;
+      }
+      this.writeOwnActive();
+    }, ACTIVE_HEARTBEAT_MS);
+    (this.heartbeatTimer as { unref?: () => void }).unref?.();
+  }
+
+  private stopHeartbeat(): void {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = undefined;
+    }
+  }
+
+  private migrateLegacy(): void {
+    const state = this.legacyState;
+    if (!state) {
+      return;
+    }
+    let keys: readonly string[];
+    try {
+      keys = [...state.keys()];
+    } catch {
+      return;
+    }
+    const legacyKeys = keys.filter(
+      (key) =>
+        key.startsWith(DAY_STATE_PREFIX) ||
+        key === LEGACY_HISTORY_STATE_KEY ||
+        key === LEGACY_TODAY_USAGE_KEY ||
+        key === LEGACY_RECORDS_STATE_KEY,
     );
-  }
+    if (legacyKeys.length === 0) {
+      return;
+    }
 
-  private persist(): void {
-    void this.state.update(TODAY_USAGE_KEY, this.today);
-    this.persistRecords();
-  }
+    const entries = new Map<string, HistoryEntry>();
+    const mergeEntry = (date: string, entry: HistoryEntry): void => {
+      const existing = entries.get(date);
+      entries.set(date, existing ? mergeDayEntries(existing, entry) : entry);
+    };
 
-  private persistRecords(): void {
-    void this.state.update(RECORDS_STATE_KEY, {
-      date: this.today.date,
-      records: this.records,
-    });
-  }
+    for (const key of keys) {
+      if (!key.startsWith(DAY_STATE_PREFIX)) {
+        continue;
+      }
+      const date = key.slice(DAY_STATE_PREFIX.length);
+      if (!DATE_KEY_PATTERN.test(date)) {
+        continue;
+      }
+      const entry = restoreDayEntry(state.get<unknown>(key), date);
+      if (entry) {
+        mergeEntry(date, entry);
+      }
+    }
 
-  private ensureToday(): void {
-    const date = localDateString(this.now());
-    if (this.today.date !== date) {
-      this.today = emptyToday(date);
-      this.records = [];
-      this.persist();
+    const legacyHistoryRaw = state.get<unknown>(LEGACY_HISTORY_STATE_KEY);
+    if (legacyHistoryRaw !== undefined) {
+      for (const [date, entry] of restoreHistory(legacyHistoryRaw)) {
+        mergeEntry(date, entry);
+      }
+    }
+
+    const legacyTodayRaw = state.get<unknown>(LEGACY_TODAY_USAGE_KEY);
+    const legacyRecordsRaw = state.get<unknown>(LEGACY_RECORDS_STATE_KEY);
+    if (legacyTodayRaw !== undefined || legacyRecordsRaw !== undefined) {
+      const rawDate =
+        isRecord(legacyTodayRaw) &&
+        typeof legacyTodayRaw.date === 'string' &&
+        DATE_KEY_PATTERN.test(legacyTodayRaw.date)
+          ? legacyTodayRaw.date
+          : isRecord(legacyRecordsRaw) &&
+              typeof legacyRecordsRaw.date === 'string' &&
+              DATE_KEY_PATTERN.test(legacyRecordsRaw.date)
+            ? legacyRecordsRaw.date
+            : localDateString(this.now());
+      const summary = restoreTodayUsage(legacyTodayRaw, rawDate);
+      const records = restoreRequestRecords(legacyRecordsRaw, rawDate);
+      if (summary.requests > 0 || records.length > 0) {
+        mergeEntry(rawDate, { summary, records });
+      }
+    }
+
+    this.refreshDays();
+    for (const [date, entry] of entries) {
+      const bucket = this.days.get(date) ?? createDayBucket(date);
+      const lines: string[] = [];
+      for (const record of entry.records) {
+        if (!bucket.records.has(record.id)) {
+          lines.push(JSON.stringify({ kind: 'record', ...record }));
+          applyRecordToBucket(bucket, record);
+        }
+      }
+      for (const residual of computeResidualUsage(entry)) {
+        const usageId = `legacy:${date}:${residual.model}`;
+        if (bucket.usageIds.has(usageId)) {
+          continue;
+        }
+        const line = {
+          kind: 'usage',
+          id: usageId,
+          model: residual.model,
+          requests: residual.aggregate.requests,
+          promptTokens: residual.aggregate.promptTokens,
+          completionTokens: residual.aggregate.completionTokens,
+          cacheHitTokens: residual.aggregate.cacheHitTokens,
+          reasoningTokens: residual.aggregate.reasoningTokens,
+          totalTokens: residual.aggregate.totalTokens,
+          estimatedRequests: residual.aggregate.estimatedRequests,
+        };
+        lines.push(JSON.stringify(line));
+        applyUsageLineToBucket(bucket, line);
+      }
+      if (lines.length > 0) {
+        this.appendLinesToFile(date, lines);
+      }
+    }
+
+    for (const key of legacyKeys) {
+      try {
+        void Promise.resolve(state.update(key, undefined)).catch(() => undefined);
+      } catch {
+        // Ignore read-only legacy state.
+      }
     }
   }
+}
+
+function computeResidualUsage(
+  entry: HistoryEntry,
+): { readonly model: string; readonly aggregate: UsageAggregate }[] {
+  const completedByModel = new Map<string, UsageAggregate>();
+  for (const record of entry.records) {
+    if (record.status !== 'completed') {
+      continue;
+    }
+    const previous = completedByModel.get(record.model) ?? emptyAggregate();
+    completedByModel.set(record.model, addAggregates(previous, aggregateFromRecord(record)));
+  }
+
+  const residuals: { readonly model: string; readonly aggregate: UsageAggregate }[] = [];
+  if (entry.summary.models.length > 0) {
+    for (const modelUsage of entry.summary.models) {
+      const completed = completedByModel.get(modelUsage.model) ?? emptyAggregate();
+      const aggregate = subtractAggregates(aggregateFromModelUsage(modelUsage), completed);
+      if (hasAggregate(aggregate)) {
+        residuals.push({ model: modelUsage.model, aggregate });
+      }
+    }
+  } else if (hasAggregate(aggregateFromSummary(entry.summary))) {
+    let completed = emptyAggregate();
+    for (const value of completedByModel.values()) {
+      completed = addAggregates(completed, value);
+    }
+    const aggregate = subtractAggregates(aggregateFromSummary(entry.summary), completed);
+    if (hasAggregate(aggregate)) {
+      residuals.push({ model: '未知模型', aggregate });
+    }
+  }
+  return residuals;
+}
+
+function mergeDayEntries(older: HistoryEntry, newer: HistoryEntry): HistoryEntry {
+  if (newer.summary.requests > 0 || newer.records.length > 0) {
+    return {
+      summary: cloneTodayUsage(newer.summary),
+      records: newer.records.map(cloneRequestRecord),
+    };
+  }
+  return {
+    summary: cloneTodayUsage(older.summary),
+    records: older.records.map(cloneRequestRecord),
+  };
 }
 
 export function formatCompactTokenCount(value: number): string {
