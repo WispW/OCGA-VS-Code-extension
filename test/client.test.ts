@@ -83,6 +83,7 @@ test('streamChat sends a Chat Completions request and parses SSE', async () => {
     async (baseUrl) => {
       const client = new OcgaClient({ userAgent: 'ocga-vscode-test/1.0' });
       const texts: string[] = [];
+      let firstChunkCalls = 0;
       const body: ChatCompletionRequestBody = {
         model: 'deepseek-v4.1-flash-fast',
         messages: [{ role: 'user', content: 'hi' }],
@@ -95,6 +96,9 @@ test('streamChat sends a Chat Completions request and parses SSE', async () => {
         body,
         signal: new AbortController().signal,
         onText: (text) => texts.push(text),
+        onFirstChunk: () => {
+          firstChunkCalls += 1;
+        },
       });
 
       assert.equal(captured.method, 'POST');
@@ -105,6 +109,7 @@ test('streamChat sends a Chat Completions request and parses SSE', async () => {
       assert.deepEqual(captured.body, body);
 
       assert.deepEqual(texts, ['Hello']);
+      assert.equal(firstChunkCalls, 1);
       assert.equal(result.reasoningContent, 'thinking');
       assert.deepEqual(result.toolCalls, [
         { id: 'call_1', name: 'read_file', arguments: '{"path":"a.txt"}' },
@@ -177,6 +182,42 @@ test('fetchModelsJson sends auth and maps HTTP errors', async () => {
           return true;
         },
       );
+    },
+  );
+});
+
+test('fetchUsageJson sends auth and returns /v1/usage payload', async () => {
+  let captured: { method?: string; url?: string; authorization?: string; userAgent?: string } = {};
+  const payload = {
+    object: 'usage',
+    key: { id: 'key_test', name: 'Test Key' },
+    daily: {
+      usedTokens: 15760,
+      limitTokens: 100000000,
+      remainingTokens: 99984240,
+      remainingPercent: 99.98,
+      unlimited: false,
+    },
+  };
+  await withServer(
+    (request, response) => {
+      captured = {
+        method: request.method,
+        url: request.url,
+        authorization: request.headers.authorization,
+        userAgent: request.headers['user-agent'],
+      };
+      response.writeHead(200, { 'Content-Type': 'application/json' });
+      response.end(JSON.stringify(payload));
+    },
+    async (baseUrl) => {
+      const client = new OcgaClient({ userAgent: 'ocga-vscode-test/1.0' });
+      const result = await client.fetchUsageJson(baseUrl, 'ocga_key');
+      assert.deepEqual(result, payload);
+      assert.equal(captured.method, 'GET');
+      assert.equal(captured.url, '/v1/usage');
+      assert.equal(captured.authorization, 'Bearer ocga_key');
+      assert.equal(captured.userAgent, 'ocga-vscode-test/1.0');
     },
   );
 });

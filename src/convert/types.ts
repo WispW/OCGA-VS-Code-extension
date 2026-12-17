@@ -57,6 +57,7 @@ export interface ChatCompletionRequestBody {
   readonly model: string;
   readonly messages: readonly OpenAIMessage[];
   readonly stream: true;
+  readonly stream_options?: { readonly include_usage: boolean };
   readonly tools?: readonly OpenAIToolDefinition[];
   readonly tool_choice?: 'auto' | 'required';
   readonly reasoning_effort?: string;

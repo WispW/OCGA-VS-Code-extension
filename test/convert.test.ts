@@ -181,6 +181,49 @@ test('omits assistant reasoning_content when thinking is disabled or tools are a
   assert.deepEqual(noToolsBody.messages[0], { role: 'assistant', content: 'history' });
 });
 
+test('keeps thinking parts out of assistant content and falls back to them for reasoning', () => {
+  const body = buildChatCompletionRequest({
+    modelId: 'deepseek-v4.1-flash',
+    messages: [
+      { role: 1, content: [{ value: 'question' }] },
+      {
+        role: 2,
+        content: [
+          { value: 'step one ', id: 'think_1', metadata: {} },
+          { value: 'step two', id: 'think_1', metadata: {} },
+          { value: 'final answer' },
+        ],
+      },
+      { role: 1, content: [{ value: 'follow up' }] },
+    ],
+    tools: [{ name: 'read_file', description: 'Read a file' }],
+    toolMode: 'auto',
+    reasoningEffort: 'high',
+  });
+
+  assert.deepEqual(body.messages, [
+    { role: 'user', content: 'question' },
+    { role: 'assistant', content: 'final answer', reasoning_content: 'step one step two' },
+    { role: 'user', content: 'follow up' },
+  ]);
+
+  const plainBody = buildChatCompletionRequest({
+    modelId: 'deepseek-v4.1-flash',
+    messages: [
+      {
+        role: 2,
+        content: [
+          { value: ['summary one', ' summary two'], id: 'think_2', metadata: {} },
+          { value: 'plain answer' },
+        ],
+      },
+    ],
+    toolMode: 'auto',
+    reasoningEffort: 'high',
+  });
+  assert.deepEqual(plainBody.messages, [{ role: 'assistant', content: 'plain answer' }]);
+});
+
 test('parses tool arguments and converts tool definitions', () => {
   assert.deepEqual(parseToolCallArguments(''), {});
   assert.deepEqual(parseToolCallArguments('{"a":1}'), { a: 1 });
@@ -220,6 +263,7 @@ test('builds request with tools, tool mode and reasoning settings', () => {
 
   assert.equal(body.model, 'deepseek-v4.1-flash-fast');
   assert.equal(body.stream, true);
+  assert.deepEqual(body.stream_options, { include_usage: true });
   assert.equal(body.tool_choice, 'required');
   assert.equal(body.reasoning_effort, 'max');
   assert.equal(body.thinking, undefined);

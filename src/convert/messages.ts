@@ -38,6 +38,23 @@ function getTextValue(part: unknown): string | undefined {
   return undefined;
 }
 
+/**
+ * `vscode.LanguageModelThinkingPart` instances expose `value` plus `id` and
+ * `metadata` fields (both optional). Text parts only carry `value`.
+ */
+function getThinkingTextValue(part: unknown): string | undefined {
+  if (!isRecord(part) || !('id' in part || 'metadata' in part)) {
+    return undefined;
+  }
+  if (typeof part.value === 'string') {
+    return part.value;
+  }
+  if (Array.isArray(part.value) && part.value.every((entry) => typeof entry === 'string')) {
+    return part.value.join('');
+  }
+  return undefined;
+}
+
 interface DataPartLike {
   readonly mimeType: string;
   readonly data: Uint8Array;
@@ -239,10 +256,19 @@ function convertAssistantMessage(
   options: ConvertMessagesOptions,
 ): OpenAIAssistantMessage {
   const textChunks: string[] = [];
+  const thinkingChunks: string[] = [];
   const toolCalls: OpenAIToolCall[] = [];
   let reasoningContent: string | undefined;
 
   for (const part of normalizeContent(message.content)) {
+    const thinking = getThinkingTextValue(part);
+    if (thinking !== undefined) {
+      if (thinking.length > 0) {
+        thinkingChunks.push(thinking);
+      }
+      continue;
+    }
+
     const text = getTextValue(part);
     if (text !== undefined) {
       textChunks.push(text);
@@ -278,6 +304,9 @@ function convertAssistantMessage(
   const text = textChunks.join('');
   if (reasoningContent === undefined && text.length > 0 && options.lookupMessageReasoning) {
     reasoningContent = options.lookupMessageReasoning(text);
+  }
+  if (reasoningContent === undefined && thinkingChunks.length > 0) {
+    reasoningContent = thinkingChunks.join('');
   }
 
   const includeAssistantReasoning = options.includeAssistantReasoning === true;

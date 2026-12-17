@@ -5,7 +5,11 @@ import { OcgaParseError, OcgaStreamError } from '../src/ocga/errors';
 
 test('streams text, accumulates reasoning and tool call arguments', () => {
   const texts: string[] = [];
-  const parser = new ChatCompletionStreamParser({ onText: (text) => texts.push(text) });
+  const toolDeltas: string[] = [];
+  const parser = new ChatCompletionStreamParser({
+    onText: (text) => texts.push(text),
+    onToolCallDelta: (text) => toolDeltas.push(text),
+  });
 
   const chunks = [
     { choices: [{ delta: { reasoning_content: 'think' } }] },
@@ -55,6 +59,7 @@ test('streams text, accumulates reasoning and tool call arguments', () => {
 
   const result = parser.end();
   assert.deepEqual(texts, ['Hello', ' world']);
+  assert.deepEqual(toolDeltas, ['get_weather{"city":', '"Beijing"}']);
   assert.equal(result.reasoningContent, 'thinking');
   assert.equal(result.finishReason, 'tool_calls');
   assert.deepEqual(result.toolCalls, [

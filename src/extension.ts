@@ -6,6 +6,7 @@ import { OcgaClient } from './ocga/client';
 import { ConfigPanel } from './panel';
 import { OcgaChatModelProvider, PROVIDER_VENDOR } from './provider';
 import { OcgaStatusBar } from './status-bar';
+import { UsageService } from './usage-service';
 
 export function activate(context: vscode.ExtensionContext): void {
   const version =
@@ -13,26 +14,40 @@ export function activate(context: vscode.ExtensionContext): void {
   const config = new ConfigManager(context);
   const catalog = new ModelCatalog(context.globalState);
   const client = new OcgaClient({ userAgent: `ocga-vscode/${version}` });
-  const provider = new OcgaChatModelProvider(config, catalog, client);
-  const statusBar = new OcgaStatusBar(config, catalog);
-  const configPanel = new ConfigPanel(context.extensionUri, config, catalog, client, provider);
+  const usageService = new UsageService(config, client, {
+    storagePath: context.globalStorageUri.fsPath,
+    legacyState: context.globalState,
+  });
+  const provider = new OcgaChatModelProvider(config, catalog, client, usageService);
+  const statusBar = new OcgaStatusBar(config, catalog, usageService);
+  const configPanel = new ConfigPanel(context.extensionUri, config, catalog, client, provider, usageService);
 
   context.subscriptions.push(
     { dispose: () => provider.dispose() },
+    usageService,
     statusBar,
     configPanel,
     vscode.lm.registerLanguageModelChatProvider(PROVIDER_VENDOR, provider),
-    vscode.commands.registerCommand('ocga.manage', () => configPanel.show()),
+    vscode.commands.registerCommand('ocga.manage', () => configPanel.show('settings')),
+    vscode.commands.registerCommand('ocga.stats', () => configPanel.show('stats')),
     ...registerCommands(config, client, catalog, provider),
     vscode.workspace.onDidChangeConfiguration((event) => {
       if (event.affectsConfiguration('ocga.baseUrl')) {
         provider.notifyChanged();
+        usageService.resetQuota();
+        void usageService.refreshQuota({ force: true });
       }
     }),
     context.secrets.onDidChange((event) => {
       if (event.key === API_KEY_SECRET) {
         provider.notifyChanged();
+        usageService.resetQuota();
+        void usageService.refreshQuota({ force: true });
       }
+    }),
+    usageService.onDidChange(() => {
+      void statusBar.refresh();
+      void configPanel.refresh();
     }),
     provider.onDidChangeLanguageModelChatInformation(() => {
       void statusBar.refresh();
@@ -41,6 +56,7 @@ export function activate(context: vscode.ExtensionContext): void {
   );
 
   void statusBar.refresh();
+  void usageService.refreshQuota({ force: true });
 }
 
 export function deactivate(): void {

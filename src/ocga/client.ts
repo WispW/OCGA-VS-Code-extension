@@ -25,10 +25,13 @@ export interface StreamChatOptions {
   readonly signal: AbortSignal;
   readonly onText?: (text: string) => void;
   readonly onReasoning?: (text: string) => void;
+  readonly onToolCallDelta?: (text: string) => void;
+  readonly onFirstChunk?: () => void;
 }
 
 const MODELS_TIMEOUT_MS = 20_000;
 const HEALTH_TIMEOUT_MS = 10_000;
+const USAGE_TIMEOUT_MS = 10_000;
 
 export class OcgaClient {
   constructor(private readonly options: OcgaClientOptions) {}
@@ -48,6 +51,24 @@ export class OcgaClient {
       return JSON.parse(text) as unknown;
     } catch (error) {
       throw new OcgaParseError(`OCGA /v1/models 返回了无法解析的 JSON：${errorMessage(error)}`);
+    }
+  }
+
+  async fetchUsageJson(baseUrl: string, apiKey: string): Promise<unknown> {
+    const url = `${baseUrl}/v1/usage`;
+    const response = await this.fetchWithTimeout(
+      url,
+      { method: 'GET', headers: this.jsonHeaders(apiKey) },
+      USAGE_TIMEOUT_MS,
+    );
+    if (!response.ok) {
+      throw await buildHttpError(response);
+    }
+    const text = await response.text();
+    try {
+      return JSON.parse(text) as unknown;
+    } catch (error) {
+      throw new OcgaParseError(`OCGA /v1/usage 返回了无法解析的 JSON：${errorMessage(error)}`);
     }
   }
 
@@ -112,10 +133,20 @@ export class OcgaClient {
     const callbacks: ChatStreamCallbacks = {
       onText: options.onText,
       onReasoning: options.onReasoning,
+      onToolCallDelta: options.onToolCallDelta,
+    };
+    let firstChunkNotified = false;
+    const notifyFirstChunk = (): void => {
+      if (firstChunkNotified) {
+        return;
+      }
+      firstChunkNotified = true;
+      options.onFirstChunk?.();
     };
     const contentType = (response.headers.get('content-type') ?? '').toLowerCase();
     if (contentType.includes('application/json') && !contentType.includes('text/event-stream')) {
       const text = await response.text();
+      notifyFirstChunk();
       let payload: unknown;
       try {
         payload = JSON.parse(text);
@@ -139,6 +170,7 @@ export class OcgaClient {
           break;
         }
         if (value) {
+          notifyFirstChunk();
           sse.feed(decoder.decode(value, { stream: true }));
         }
       }

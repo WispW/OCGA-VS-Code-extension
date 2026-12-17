@@ -1,4 +1,5 @@
 import { OcgaParseError, OcgaStreamError } from '../ocga/errors';
+import { mergeUsagePayload } from '../usages';
 
 export interface RawToolCall {
   readonly id: string;
@@ -16,6 +17,7 @@ export interface ChatStreamResult {
 export interface ChatStreamCallbacks {
   readonly onText?: (text: string) => void;
   readonly onReasoning?: (text: string) => void;
+  readonly onToolCallDelta?: (text: string) => void;
 }
 
 interface ToolCallAccumulator {
@@ -108,7 +110,7 @@ export class ChatCompletionStreamParser {
     throwIfErrorPayload(payload);
 
     if ('usage' in payload) {
-      this.usage = payload.usage;
+      this.usage = mergeUsagePayload(this.usage, payload.usage);
     }
 
     const choices = Array.isArray(payload.choices) ? payload.choices : [];
@@ -193,11 +195,16 @@ export class ChatCompletionStreamParser {
       if (rawId && !accumulator.id) {
         accumulator.id = rawId;
       }
+      const isNewName = Boolean(rawName && !accumulator.name);
       if (rawName && !accumulator.name) {
         accumulator.name = rawName;
       }
       if (rawArguments !== undefined) {
         accumulator.arguments += rawArguments;
+        const delta = `${isNewName && rawName ? rawName : ''}${rawArguments}`;
+        if (delta.length > 0) {
+          this.callbacks.onToolCallDelta?.(delta);
+        }
       }
     }
   }

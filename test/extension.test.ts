@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { createServer, type IncomingMessage } from 'node:http';
 import Module, { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
@@ -27,6 +29,14 @@ class MockEventEmitter<T = void> {
 
 class MockTextPart {
   constructor(readonly value: string) {}
+}
+
+class MockThinkingPart {
+  constructor(
+    readonly value: string | string[],
+    readonly id?: string,
+    readonly metadata?: { readonly [key: string]: unknown },
+  ) {}
 }
 
 class MockToolCallPart {
@@ -98,6 +108,20 @@ function createProgress(): ProgressCollector {
 
 async function flushAsync(): Promise<void> {
   await new Promise<void>((resolve) => setImmediate(resolve));
+}
+
+async function waitFor(
+  predicate: () => boolean,
+  description: string,
+  timeoutMs = 2000,
+): Promise<void> {
+  const startedAt = Date.now();
+  while (!predicate()) {
+    if (Date.now() - startedAt > timeoutMs) {
+      throw new Error(`Timed out waiting for ${description}`);
+    }
+    await new Promise<void>((resolve) => setTimeout(resolve, 5));
+  }
 }
 
 function readBody(request: IncomingMessage): Promise<string> {
@@ -175,6 +199,7 @@ const vscodeMock = {
   EventEmitter: MockEventEmitter,
   CancellationError: MockCancellationError,
   LanguageModelTextPart: MockTextPart,
+  LanguageModelThinkingPart: MockThinkingPart,
   LanguageModelToolCallPart: MockToolCallPart,
   LanguageModelDataPart: MockDataPart,
   LanguageModelChatToolMode: { Auto: 1, Required: 2 },
@@ -331,27 +356,101 @@ try {
 
 test('extension integrates manage commands, model catalog and chat streaming', async (t) => {
   const globalState = new FakeMemento();
+  const storageDir = mkdtempSync(path.join(tmpdir(), 'ocga-extension-storage-'));
+  const pad2 = (value: number) => String(value).padStart(2, '0');
+  const formatLocalDate = (date: Date) =>
+    `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
+  const now = new Date();
+  const todayDate = formatLocalDate(now);
+  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1, 12, 0, 0);
+  const yesterdayDate = formatLocalDate(yesterday);
+  const yesterdayStartedAt = yesterday.getTime();
+  await globalState.update('ocga.usages.history.v1', {
+    days: {
+      [yesterdayDate]: {
+        summary: {
+          date: yesterdayDate,
+          promptTokens: 30,
+          completionTokens: 6,
+          cacheHitTokens: 10,
+          reasoningTokens: 2,
+          totalTokens: 36,
+          requests: 2,
+          estimatedRequests: 0,
+          models: [
+            {
+              model: 'yesterday-model',
+              requests: 2,
+              promptTokens: 30,
+              completionTokens: 6,
+              cacheHitTokens: 10,
+              reasoningTokens: 2,
+              totalTokens: 36,
+              estimatedRequests: 0,
+            },
+          ],
+        },
+        records: [
+          {
+            id: 'req_yesterday_2',
+            model: 'yesterday-model',
+            startedAt: yesterdayStartedAt + 10_000,
+            firstChunkAt: yesterdayStartedAt + 10_080,
+            finishedAt: yesterdayStartedAt + 10_500,
+            status: 'completed',
+            promptTokens: 20,
+            completionTokens: 4,
+            cacheHitTokens: 10,
+            reasoningTokens: 2,
+            totalTokens: 24,
+            estimated: false,
+            ttftMs: 80,
+            durationMs: 420,
+            outputSpeed: 4 / 0.42,
+          },
+          {
+            id: 'req_yesterday_1',
+            model: 'yesterday-model',
+            startedAt: yesterdayStartedAt,
+            firstChunkAt: yesterdayStartedAt + 120,
+            finishedAt: yesterdayStartedAt + 620,
+            status: 'completed',
+            promptTokens: 10,
+            completionTokens: 2,
+            cacheHitTokens: 0,
+            reasoningTokens: 0,
+            totalTokens: 12,
+            estimated: true,
+            ttftMs: 120,
+            durationMs: 500,
+            outputSpeed: 4,
+          },
+        ],
+      },
+    },
+  });
   const subscriptions: Array<{ dispose?(): void }> = [];
   extensionModule.activate({
     subscriptions,
     globalState,
+    globalStorageUri: { path: storageDir, fsPath: storageDir },
     secrets: secretsApi,
     extensionUri: { path: '/tmp/ocga-extension', fsPath: '/tmp/ocga-extension' },
     extension: { packageJSON: { version: '2026.12.17' } },
   });
 
-  assert.deepEqual([...registeredCommands.keys()].sort(), ['ocga.manage', 'ocga.updateModels']);
+  assert.deepEqual([...registeredCommands.keys()].sort(), ['ocga.manage', 'ocga.stats', 'ocga.updateModels']);
   assert.ok(provider, 'language model provider should be registered');
 
   await flushAsync();
   assert.equal(statusBarItems.length, 1);
   const statusBarItem = statusBarItems[0];
   assert.equal(statusBarItem.id, 'ocga.status');
-  assert.equal(statusBarItem.alignment, 1);
-  assert.equal(statusBarItem.command, 'ocga.manage');
+  assert.equal(statusBarItem.alignment, 2);
+  assert.equal(statusBarItem.command, 'ocga.stats');
   assert.equal(statusBarItem.visible, true);
   assert.match(String(statusBarItem.text), /OCGA/);
-  assert.match(String(statusBarItem.tooltip), /点击打开配置面板/);
+  assert.match(String(statusBarItem.tooltip), /点击打开统计面板/);
   assert.equal(statusBarItem.backgroundColor?.id, 'statusBarItem.warningBackground');
 
   let changeEvents = 0;
@@ -382,7 +481,46 @@ test('extension integrates manage commands, model catalog and chat streaming', a
   };
 
   const capturedRequests: CapturedChatRequest[] = [];
-  let responseKind: 'tool' | 'final' | 'simple' | 'plainReasoning' = 'tool';
+  let responseKind: 'tool' | 'final' | 'simple' | 'plainReasoning' | 'slow' = 'tool';
+  let releaseSlowStream: (() => void) | undefined;
+  const releaseSlow = (): void => {
+    const resolve = releaseSlowStream;
+    releaseSlowStream = undefined;
+    if (resolve) {
+      resolve();
+    }
+  };
+  let quotaMode: 'limited' | 'unlimited' = 'limited';
+  const limitedQuota = {
+    object: 'usage',
+    key: { id: 'key_test_limited', name: '测试 Key（限额）' },
+    daily: {
+      usedTokens: 15760,
+      limitTokens: 100000000,
+      remainingTokens: 99984240,
+      remainingPercent: 99.98,
+      unlimited: false,
+      windowStart: 1797436800000,
+      resetsAt: 1797523200000,
+      secondsUntilReset: 5677,
+    },
+    sampledAt: 1797517523571,
+  };
+  const unlimitedQuota = {
+    object: 'usage',
+    key: { id: 'key_test_unlimited', name: '测试 Key（无限制）' },
+    daily: {
+      usedTokens: 387366173,
+      limitTokens: null,
+      remainingTokens: null,
+      remainingPercent: 100,
+      unlimited: true,
+      windowStart: 1797436800000,
+      resetsAt: 1797523200000,
+      secondsUntilReset: 5653,
+    },
+    sampledAt: 1797517547322,
+  };
 
   const server = createServer((request, response) => {
     void (async () => {
@@ -394,6 +532,17 @@ test('extension integrates manage commands, model catalog and chat streaming', a
         }
         response.writeHead(200, { 'Content-Type': 'application/json' });
         response.end(JSON.stringify(modelsPayload));
+        return;
+      }
+
+      if (request.method === 'GET' && request.url === '/v1/usage') {
+        if (request.headers.authorization !== 'Bearer ocga_manage_key') {
+          response.writeHead(401, { 'Content-Type': 'application/json' });
+          response.end(JSON.stringify({ error: { message: 'Missing API key', code: 'invalid_api_key' } }));
+          return;
+        }
+        response.writeHead(200, { 'Content-Type': 'application/json' });
+        response.end(JSON.stringify(quotaMode === 'limited' ? limitedQuota : unlimitedQuota));
         return;
       }
 
@@ -445,11 +594,27 @@ test('extension integrates manage commands, model catalog and chat streaming', a
         } else if (responseKind === 'final') {
           send({ choices: [{ delta: { content: 'final answer' }, finish_reason: 'stop' }] });
         } else if (responseKind === 'plainReasoning') {
-          send({ choices: [{ delta: { reasoning_content: 'plain thinking' } }] });
+          send({ choices: [{ delta: { reasoning_content: 'plain ' } }] });
+          send({ choices: [{ delta: { reasoning_content: 'thinking' } }] });
           send({ choices: [{ delta: { content: 'plain final answer' }, finish_reason: 'stop' }] });
+        } else if (responseKind === 'slow') {
+          send({ choices: [{ delta: { content: 'live ' } }] });
+          await new Promise<void>((resolve) => {
+            releaseSlowStream = resolve;
+          });
+          send({ choices: [{ delta: { content: 'done' }, finish_reason: 'stop' }] });
         } else {
           send({ choices: [{ delta: { content: 'simple answer' }, finish_reason: 'stop' }] });
         }
+        send({ choices: [], usage: { prompt_tokens: 100 } });
+        send({
+          choices: [],
+          usage: {
+            completion_tokens: 20,
+            prompt_cache_hit_tokens: 40,
+            completion_tokens_details: { reasoning_tokens: 5 },
+          },
+        });
         response.write('data: [DONE]\n\n');
         response.end();
         return;
@@ -488,9 +653,27 @@ test('extension integrates manage commands, model catalog and chat streaming', a
       await vscodeMock.commands.executeCommand('ocga.manage');
       assert.equal(webviewPanels.length, 1);
       const panel = webviewPanels[0];
-      assert.equal(panel.title, 'OCGA 配置');
-      assert.equal(panel.viewType, 'ocga.config');
+      assert.equal(panel.title, 'OCGA');
+      assert.equal(panel.viewType, 'ocga.panel');
       assert.match(panel.webview.html, /OCGA 配置/);
+      assert.match(panel.webview.html, /今日用量/);
+      assert.match(panel.webview.html, /请求记录/);
+      assert.match(panel.webview.html, /id="view-stats"/);
+      assert.match(panel.webview.html, /id="view-settings"/);
+      assert.match(panel.webview.html, /id="btn-open-settings"/);
+      assert.match(panel.webview.html, /id="btn-back-stats"/);
+      assert.match(panel.webview.html, /id="records-body"/);
+      assert.match(panel.webview.html, /id="records-summary"/);
+      assert.match(panel.webview.html, /id="records-pager"/);
+      assert.match(panel.webview.html, /id="records-page-info"/);
+      assert.match(panel.webview.html, /id="btn-records-prev"/);
+      assert.match(panel.webview.html, /id="btn-records-next"/);
+      assert.match(panel.webview.html, /id="day-bar"/);
+      assert.match(panel.webview.html, /id="today-total-label"/);
+      assert.match(
+        panel.webview.html,
+        /<th>时间<\/th>\s*<th>状态<\/th>\s*<th>思考等级<\/th>\s*<th class="num">输入<\/th>\s*<th class="num">输出<\/th>\s*<th class="num">缓存率<\/th>\s*<th class="num">耗时<\/th>\s*<th class="num">首字<\/th>\s*<th class="num">速度<\/th>/,
+      );
       assert.match(panel.webview.html, /id="base-url"/);
       assert.match(panel.webview.html, /id="api-key"/);
       assert.doesNotMatch(panel.webview.html, /id="reasoning-effort"/);
@@ -500,6 +683,69 @@ test('extension integrates manage commands, model catalog and chat streaming', a
       const scriptMatch = panel.webview.html.match(/<script nonce="([^"]+)">([\s\S]*?)<\/script>/);
       assert.ok(scriptMatch, 'panel script tag should exist');
       assert.doesNotThrow(() => new Function(scriptMatch[2]));
+      assert.match(scriptMatch[2], /等待响应/);
+      assert.match(scriptMatch[2], /输出中/);
+      assert.match(scriptMatch[2], /type: 'setDate'/);
+      assert.match(scriptMatch[2], /RECORDS_PAGE_SIZE = 10/);
+      assert.match(scriptMatch[2], /第 ' \+ recordsPage \+ ' \/ ' \+ recordsTotalPages \+ ' 页/);
+      assert.match(panel.webview.html, /上一页/);
+      assert.match(panel.webview.html, /下一页/);
+      assert.match(panel.webview.html, /min-height: 100vh/);
+      assert.match(panel.webview.html, /\.container \{ width: 100%; max-width: 1200px; margin: auto; \}/);
+      assert.doesNotMatch(panel.webview.html, /records-card/);
+      assert.doesNotMatch(panel.webview.html, /records-live/);
+      assert.match(panel.webview.html, /table-layout: fixed/);
+      const tableMatch = panel.webview.html.match(
+        /<table class="stats-table records-table">([\s\S]*?)<\/table>/,
+      );
+      assert.ok(tableMatch, 'records table should exist');
+      assert.match(
+        tableMatch[1],
+        /<colgroup>[\s\S]*?<\/colgroup>\s*<thead>[\s\S]*?<\/thead>\s*<tbody id="records-body"><\/tbody>/,
+      );
+      assert.equal((tableMatch[1].match(/<col style="width: \d+%" \/>/g) ?? []).length, 9);
+      assert.equal((tableMatch[1].match(/<th[ >]/g) ?? []).length, 9);
+      assert.match(panel.webview.html, /\.hero \{ align-items: flex-start; flex-wrap: wrap; \}/);
+      assert.match(
+        panel.webview.html,
+        /\.hero-actions \{ margin-left: 0; width: 100%; justify-content: flex-start; \}/,
+      );
+      assert.doesNotMatch(panel.webview.html, /flex-wn/);
+      assert.match(panel.webview.html, /\.stats-table \.num \{ text-align: center;/);
+      assert.match(
+        panel.webview.html,
+        /\.records-table th, \.records-table td \{\s*text-align: center;\s*vertical-align: middle;\s*overflow: hidden;/,
+      );
+      assert.match(scriptMatch[2], /requestAnimationFrame/);
+      assert.match(scriptMatch[2], /resolveLiveTiming/);
+      assert.match(scriptMatch[2], /applyRecordToRow/);
+      assert.match(scriptMatch[2], /function effortLabel/);
+      assert.match(scriptMatch[2], /getElementById\('today-output'\)/);
+      for (const id of [
+        'today-total',
+        'today-requests',
+        'today-input',
+        'today-output',
+        'records-body',
+        'records-summary',
+        'records-pager',
+        'records-page-info',
+        'btn-records-prev',
+        'btn-records-next',
+        'day-bar',
+        'quota-key',
+        'quota-percent',
+        'quota-progress-fill',
+        'quota-details',
+        'quota-reset',
+        'quota-error',
+        'btn-refresh-quota',
+      ]) {
+        assert.ok(
+          scriptMatch[2].includes(`getElementById('${id}')`),
+          `panel script should bind element: ${id}`,
+        );
+      }
       const htmlIds = [...panel.webview.html.matchAll(/ id="([^"]+)"/g)].map((match) => match[1]);
       assert.equal(new Set(htmlIds).size, htmlIds.length, 'panel HTML ids should be unique');
       const referencedIds = [...scriptMatch[2].matchAll(/getElementById\('([^']+)'\)/g)].map(
@@ -511,10 +757,22 @@ test('extension integrates manage commands, model catalog and chat streaming', a
 
       await panel.send({ type: 'ready' });
       const initialState = panel.postedMessages.filter((message: any) => message.type === 'state').at(-1).state;
+      assert.equal(initialState.view, 'settings');
       assert.equal(initialState.baseUrl, '');
       assert.equal(initialState.hasApiKey, false);
       assert.equal('reasoningEffort' in initialState, false);
       assert.deepEqual(initialState.catalog, { source: 'default', models: [] });
+      assert.equal(initialState.usage.today.requests, 0);
+      assert.equal(initialState.usage.today.totalTokens, 0);
+      assert.equal(initialState.usage.quota.status, 'idle');
+      assert.deepEqual(initialState.usage.records, []);
+      assert.equal(initialState.usage.selectedDate, todayDate);
+      assert.equal(initialState.usage.day.date, todayDate);
+      assert.equal(initialState.usage.day.requests, 0);
+      assert.deepEqual(initialState.usage.days, [
+        { date: todayDate, requests: 0, totalTokens: 0 },
+        { date: yesterdayDate, requests: 2, totalTokens: 36 },
+      ]);
 
       await panel.send({
         type: 'save',
@@ -595,6 +853,39 @@ test('extension integrates manage commands, model catalog and chat streaming', a
       assert.match(emptyBaseUpdateNotice.message, /模型列表已更新/);
     });
 
+    await t.test('stats panel and status bar show quota and local usage', async () => {
+      const panel = webviewPanels[0];
+
+      await waitFor(() => String(statusBarItem.text).startsWith('$(graph) 99.98%'), 'limited quota status bar');
+      assert.equal(statusBarItem.text, '$(graph) 99.98% · 15.8K');
+      assert.match(String(statusBarItem.tooltip), /剩余额度：99\.98%/);
+      assert.match(String(statusBarItem.tooltip), /已用 Token：15,760 \/ 100,000,000/);
+      assert.match(String(statusBarItem.tooltip), /本机今日：0 tokens/);
+      assert.equal(statusBarItem.backgroundColor, undefined);
+
+      await panel.send({ type: 'setView', view: 'stats' });
+      const stateAfterSetView = panel.postedMessages
+        .filter((message: any) => message.type === 'state')
+        .at(-1).state;
+      assert.equal(stateAfterSetView.view, 'stats');
+      assert.equal(stateAfterSetView.usage.quota.status, 'ready');
+      assert.equal(stateAfterSetView.usage.quota.quota.unlimited, false);
+      assert.equal(stateAfterSetView.usage.quota.quota.remainingPercent, 99.98);
+      assert.equal(stateAfterSetView.usage.quota.quota.usedTokens, 15760);
+
+      quotaMode = 'unlimited';
+      await panel.send({ type: 'refreshQuota' });
+      await waitFor(() => statusBarItem.text === '$(graph) 387.4M', 'unlimited quota status bar');
+      const unlimitedState = panel.postedMessages
+        .filter((message: any) => message.type === 'state')
+        .at(-1).state;
+      assert.equal(unlimitedState.usage.quota.status, 'ready');
+      assert.equal(unlimitedState.usage.quota.quota.unlimited, true);
+      assert.equal(unlimitedState.usage.quota.quota.limitTokens, null);
+      assert.equal(unlimitedState.usage.quota.quota.usedTokens, 387366173);
+      assert.match(String(statusBarItem.tooltip), /当前 Key 无每日额度限制/);
+    });
+
     await t.test('updateModels command and panel action manually sync and cache /v1/models', async () => {
       const panel = webviewPanels[0];
       const eventsBefore = changeEvents;
@@ -656,11 +947,13 @@ test('extension integrates manage commands, model catalog and chat streaming', a
         createToken(),
       );
 
-      assert.equal(firstProgress.parts.length, 2);
-      assert.ok(firstProgress.parts[0] instanceof MockTextPart);
-      assert.equal((firstProgress.parts[0] as MockTextPart).value, 'checking');
-      assert.ok(firstProgress.parts[1] instanceof MockToolCallPart);
-      const reportedTool = firstProgress.parts[1] as MockToolCallPart;
+      assert.equal(firstProgress.parts.length, 3);
+      assert.ok(firstProgress.parts[0] instanceof MockThinkingPart);
+      assert.equal((firstProgress.parts[0] as MockThinkingPart).value, 'step by step');
+      assert.ok(firstProgress.parts[1] instanceof MockTextPart);
+      assert.equal((firstProgress.parts[1] as MockTextPart).value, 'checking');
+      assert.ok(firstProgress.parts[2] instanceof MockToolCallPart);
+      const reportedTool = firstProgress.parts[2] as MockToolCallPart;
       assert.equal(reportedTool.callId, 'call_1');
       assert.equal(reportedTool.name, 'read_file');
       assert.deepEqual(reportedTool.input, { path: 'a.txt' });
@@ -737,8 +1030,13 @@ test('extension integrates manage commands, model catalog and chat streaming', a
         firstProgress,
         createToken(),
       );
-      assert.equal(firstProgress.parts.length, 1);
-      assert.equal((firstProgress.parts[0] as MockTextPart).value, 'plain final answer');
+      assert.equal(firstProgress.parts.length, 3);
+      assert.ok(firstProgress.parts[0] instanceof MockThinkingPart);
+      assert.equal((firstProgress.parts[0] as MockThinkingPart).value, 'plain ');
+      assert.ok(firstProgress.parts[1] instanceof MockThinkingPart);
+      assert.equal((firstProgress.parts[1] as MockThinkingPart).value, 'thinking');
+      assert.ok(firstProgress.parts[2] instanceof MockTextPart);
+      assert.equal((firstProgress.parts[2] as MockTextPart).value, 'plain final answer');
 
       // Next request carries tools and the plain assistant history (no tool_calls).
       responseKind = 'simple';
@@ -811,9 +1109,211 @@ test('extension integrates manage commands, model catalog and chat streaming', a
       assert.equal(request.body.reasoning_effort, 'high');
       assert.equal(request.body.thinking, undefined);
       assert.equal(request.body.service_tier, undefined);
+
+      // Even if the upstream response carries reasoning_content, disabling
+      // thinking must not report thinking parts to VS Code.
+      responseKind = 'plainReasoning';
+      const disabledThinkingProgress = createProgress();
+      await provider.provideLanguageModelChatResponse(
+        model,
+        [{ role: 1, content: [{ value: 'hi' }] }],
+        { toolMode: 1, modelConfiguration: { reasoningEffort: 'none' } },
+        disabledThinkingProgress,
+        createToken(),
+      );
+      assert.equal(disabledThinkingProgress.parts.length, 1);
+      assert.ok(disabledThinkingProgress.parts[0] instanceof MockTextPart);
+      assert.equal((disabledThinkingProgress.parts[0] as MockTextPart).value, 'plain final answer');
+      responseKind = 'simple';
+    });
+
+    await t.test('today usage stats aggregate successful response usage', async () => {
+      const panel = webviewPanels[0];
+      await panel.send({ type: 'refresh' });
+      const state = panel.postedMessages
+        .filter((message: any) => message.type === 'state')
+        .at(-1).state;
+      const today = state.usage.today;
+      assert.equal(today.date.length, 10);
+      assert.equal(today.requests, 8);
+      assert.equal(today.estimatedRequests, 0);
+      assert.equal(today.promptTokens, 800);
+      assert.equal(today.completionTokens, 160);
+      assert.equal(today.cacheHitTokens, 320);
+      assert.equal(today.reasoningTokens, 40);
+      assert.equal(today.totalTokens, 960);
+      assert.equal(today.models.length, 1);
+      assert.deepEqual(today.models[0], {
+        model: 'server-model-a',
+        requests: 8,
+        promptTokens: 800,
+        completionTokens: 160,
+        cacheHitTokens: 320,
+        reasoningTokens: 40,
+        totalTokens: 960,
+        estimatedRequests: 0,
+      });
+      assert.match(String(statusBarItem.tooltip), /本机今日：960 tokens/);
+
+      const records = state.usage.records as any[];
+      assert.equal(records.length, 8);
+      const efforts: string[] = [];
+      for (const record of records) {
+        assert.equal(record.model, 'server-model-a');
+        assert.equal(record.status, 'completed');
+        assert.equal(record.estimated, false);
+        assert.equal(record.promptTokens, 100);
+        assert.equal(record.completionTokens, 20);
+        assert.equal(record.cacheHitTokens, 40);
+        assert.ok(['none', 'low', 'high', 'max'].includes(record.effort));
+        efforts.push(record.effort);
+        assert.equal(record.reasoningTokens, 5);
+        assert.equal(record.totalTokens, 120);
+        assert.equal(typeof record.startedAt, 'number');
+        assert.equal(typeof record.finishedAt, 'number');
+        assert.equal(typeof record.ttftMs, 'number');
+        assert.equal(typeof record.durationMs, 'number');
+      }
+      assert.ok(efforts.includes('high'));
+      assert.ok(efforts.includes('none'));
+
+      // The stats view action switches back to settings within the same panel.
+      await panel.send({ type: 'setView', view: 'settings' });
+      const settingsState = panel.postedMessages
+        .filter((message: any) => message.type === 'state')
+        .at(-1).state;
+      assert.equal(settingsState.view, 'settings');
+      await vscodeMock.commands.executeCommand('ocga.stats');
+      await waitFor(
+        () =>
+          panel.postedMessages
+            .filter((message: any) => message.type === 'state')
+            .at(-1)?.state?.view === 'stats',
+        'stats command switches view',
+      );
+      const statsState = panel.postedMessages
+        .filter((message: any) => message.type === 'state')
+        .at(-1).state;
+      assert.equal(statsState.view, 'stats');
+    });
+
+    await t.test('panel switches between daily request records', async () => {
+      const panel = webviewPanels[0];
+      assert.equal(panel.viewType, 'ocga.panel');
+
+      await panel.send({ type: 'setDate', date: yesterdayDate });
+      const yesterdayState = panel.postedMessages
+        .filter((message: any) => message.type === 'state')
+        .at(-1).state;
+      assert.equal(yesterdayState.usage.selectedDate, yesterdayDate);
+      assert.equal(yesterdayState.usage.day.date, yesterdayDate);
+      assert.equal(yesterdayState.usage.day.requests, 2);
+      assert.equal(yesterdayState.usage.day.totalTokens, 36);
+      assert.equal(yesterdayState.usage.records.length, 2);
+      assert.deepEqual(
+        yesterdayState.usage.records.map((record: any) => record.id),
+        ['req_yesterday_2', 'req_yesterday_1'],
+      );
+      assert.equal(yesterdayState.usage.records[0].ttftMs, 80);
+      assert.equal(yesterdayState.usage.records[0].durationMs, 420);
+      assert.equal(yesterdayState.usage.today.requests, 8);
+
+      await panel.send({ type: 'setDate', date: todayDate });
+      const todayState = panel.postedMessages
+        .filter((message: any) => message.type === 'state')
+        .at(-1).state;
+      assert.equal(todayState.usage.selectedDate, todayDate);
+      assert.equal(todayState.usage.day.date, todayDate);
+      assert.equal(todayState.usage.day.requests, 8);
+      assert.equal(todayState.usage.records.length, 8);
+
+      // An invalid date message is ignored.
+      await panel.send({ type: 'setDate', date: 'not-a-date' });
+      const ignoredState = panel.postedMessages
+        .filter((message: any) => message.type === 'state')
+        .at(-1).state;
+      assert.equal(ignoredState.usage.selectedDate, todayDate);
+    });
+
+    await t.test('streaming requests appear live in records and settle with real usage', async () => {
+      const panel = webviewPanels[0];
+      await panel.send({ type: 'setView', view: 'stats' });
+      const model = (await provider.provideLanguageModelChatInformation({ silent: true }, createToken()))[0];
+
+      responseKind = 'slow';
+      releaseSlowStream = undefined;
+      const progress = createProgress();
+      const pending = provider.provideLanguageModelChatResponse(
+        model,
+        [{ role: 1, content: [{ value: 'record this stream live' }] }],
+        { toolMode: 1 },
+        progress,
+        createToken(),
+      );
+
+      await waitFor(() => typeof releaseSlowStream === 'function', 'slow response to start streaming');
+      await waitFor(() => {
+        const lastState = panel.postedMessages
+          .filter((message: any) => message.type === 'state')
+          .at(-1)?.state;
+        const record = lastState?.usage?.records?.[0];
+        return Boolean(record && record.status === 'streaming' && record.completionTokens > 0);
+      }, 'live streaming record in panel state');
+
+      const liveState = panel.postedMessages
+        .filter((message: any) => message.type === 'state')
+        .at(-1).state;
+      const liveRecord = liveState.usage.records[0];
+      assert.equal(liveRecord.status, 'streaming');
+      assert.equal(liveRecord.model, 'server-model-a');
+      assert.equal(liveRecord.estimated, true);
+      assert.ok(liveRecord.promptTokens > 0);
+      assert.ok(liveRecord.completionTokens > 0);
+      assert.equal(liveRecord.totalTokens, liveRecord.promptTokens + liveRecord.completionTokens);
+      assert.equal(typeof liveRecord.ttftMs, 'number');
+      assert.equal(typeof liveRecord.durationMs, 'number');
+      assert.equal(liveState.usage.today.requests, 8);
+      assert.equal(liveState.usage.records.length, 9);
+
+      releaseSlow();
+      await pending;
+      await waitFor(() => {
+        const lastState = panel.postedMessages
+          .filter((message: any) => message.type === 'state')
+          .at(-1)?.state;
+        const record = lastState?.usage?.records?.[0];
+        return Boolean(record && record.status === 'completed');
+      }, 'completed streaming record in panel state');
+
+      const finalState = panel.postedMessages
+        .filter((message: any) => message.type === 'state')
+        .at(-1).state;
+      const finalRecord = finalState.usage.records[0];
+      assert.equal(finalRecord.status, 'completed');
+      assert.equal(finalRecord.estimated, false);
+      assert.equal(finalRecord.promptTokens, 100);
+      assert.equal(finalRecord.completionTokens, 20);
+      assert.equal(finalRecord.cacheHitTokens, 40);
+      assert.equal(finalRecord.reasoningTokens, 5);
+      assert.equal(finalRecord.totalTokens, 120);
+      assert.equal(typeof finalRecord.ttftMs, 'number');
+      assert.ok(finalRecord.ttftMs >= 0);
+      assert.equal(typeof finalRecord.durationMs, 'number');
+      assert.ok(finalRecord.durationMs >= 0);
+      assert.equal(typeof finalRecord.outputSpeed, 'number');
+      assert.ok(finalRecord.outputSpeed > 0);
+      assert.equal(finalState.usage.today.requests, 9);
+      assert.equal(finalState.usage.today.totalTokens, 1080);
+      assert.equal(finalState.usage.records.length, 9);
+      assert.equal(progress.parts.length, 2);
+      responseKind = 'simple';
     });
   } finally {
+    for (const subscription of subscriptions) {
+      subscription.dispose?.();
+    }
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(storageDir, { recursive: true, force: true });
   }
 });
