@@ -29,6 +29,14 @@ class MockTextPart {
   constructor(readonly value: string) {}
 }
 
+class MockThinkingPart {
+  constructor(
+    readonly value: string | string[],
+    readonly id?: string,
+    readonly metadata?: { readonly [key: string]: unknown },
+  ) {}
+}
+
 class MockToolCallPart {
   constructor(
     readonly callId: string,
@@ -189,6 +197,7 @@ const vscodeMock = {
   EventEmitter: MockEventEmitter,
   CancellationError: MockCancellationError,
   LanguageModelTextPart: MockTextPart,
+  LanguageModelThinkingPart: MockThinkingPart,
   LanguageModelToolCallPart: MockToolCallPart,
   LanguageModelDataPart: MockDataPart,
   LanguageModelChatToolMode: { Auto: 1, Required: 2 },
@@ -509,7 +518,8 @@ test('extension integrates manage commands, model catalog and chat streaming', a
         } else if (responseKind === 'final') {
           send({ choices: [{ delta: { content: 'final answer' }, finish_reason: 'stop' }] });
         } else if (responseKind === 'plainReasoning') {
-          send({ choices: [{ delta: { reasoning_content: 'plain thinking' } }] });
+          send({ choices: [{ delta: { reasoning_content: 'plain ' } }] });
+          send({ choices: [{ delta: { reasoning_content: 'thinking' } }] });
           send({ choices: [{ delta: { content: 'plain final answer' }, finish_reason: 'stop' }] });
         } else if (responseKind === 'slow') {
           send({ choices: [{ delta: { content: 'live ' } }] });
@@ -782,11 +792,13 @@ test('extension integrates manage commands, model catalog and chat streaming', a
         createToken(),
       );
 
-      assert.equal(firstProgress.parts.length, 2);
-      assert.ok(firstProgress.parts[0] instanceof MockTextPart);
-      assert.equal((firstProgress.parts[0] as MockTextPart).value, 'checking');
-      assert.ok(firstProgress.parts[1] instanceof MockToolCallPart);
-      const reportedTool = firstProgress.parts[1] as MockToolCallPart;
+      assert.equal(firstProgress.parts.length, 3);
+      assert.ok(firstProgress.parts[0] instanceof MockThinkingPart);
+      assert.equal((firstProgress.parts[0] as MockThinkingPart).value, 'step by step');
+      assert.ok(firstProgress.parts[1] instanceof MockTextPart);
+      assert.equal((firstProgress.parts[1] as MockTextPart).value, 'checking');
+      assert.ok(firstProgress.parts[2] instanceof MockToolCallPart);
+      const reportedTool = firstProgress.parts[2] as MockToolCallPart;
       assert.equal(reportedTool.callId, 'call_1');
       assert.equal(reportedTool.name, 'read_file');
       assert.deepEqual(reportedTool.input, { path: 'a.txt' });
@@ -863,8 +875,13 @@ test('extension integrates manage commands, model catalog and chat streaming', a
         firstProgress,
         createToken(),
       );
-      assert.equal(firstProgress.parts.length, 1);
-      assert.equal((firstProgress.parts[0] as MockTextPart).value, 'plain final answer');
+      assert.equal(firstProgress.parts.length, 3);
+      assert.ok(firstProgress.parts[0] instanceof MockThinkingPart);
+      assert.equal((firstProgress.parts[0] as MockThinkingPart).value, 'plain ');
+      assert.ok(firstProgress.parts[1] instanceof MockThinkingPart);
+      assert.equal((firstProgress.parts[1] as MockThinkingPart).value, 'thinking');
+      assert.ok(firstProgress.parts[2] instanceof MockTextPart);
+      assert.equal((firstProgress.parts[2] as MockTextPart).value, 'plain final answer');
 
       // Next request carries tools and the plain assistant history (no tool_calls).
       responseKind = 'simple';
@@ -937,6 +954,22 @@ test('extension integrates manage commands, model catalog and chat streaming', a
       assert.equal(request.body.reasoning_effort, 'high');
       assert.equal(request.body.thinking, undefined);
       assert.equal(request.body.service_tier, undefined);
+
+      // Even if the upstream response carries reasoning_content, disabling
+      // thinking must not report thinking parts to VS Code.
+      responseKind = 'plainReasoning';
+      const disabledThinkingProgress = createProgress();
+      await provider.provideLanguageModelChatResponse(
+        model,
+        [{ role: 1, content: [{ value: 'hi' }] }],
+        { toolMode: 1, modelConfiguration: { reasoningEffort: 'none' } },
+        disabledThinkingProgress,
+        createToken(),
+      );
+      assert.equal(disabledThinkingProgress.parts.length, 1);
+      assert.ok(disabledThinkingProgress.parts[0] instanceof MockTextPart);
+      assert.equal((disabledThinkingProgress.parts[0] as MockTextPart).value, 'plain final answer');
+      responseKind = 'simple';
     });
 
     await t.test('today usage stats aggregate successful response usage', async () => {
@@ -947,28 +980,28 @@ test('extension integrates manage commands, model catalog and chat streaming', a
         .at(-1).state;
       const today = state.usage.today;
       assert.equal(today.date.length, 10);
-      assert.equal(today.requests, 7);
+      assert.equal(today.requests, 8);
       assert.equal(today.estimatedRequests, 0);
-      assert.equal(today.promptTokens, 700);
-      assert.equal(today.completionTokens, 140);
-      assert.equal(today.cacheHitTokens, 280);
-      assert.equal(today.reasoningTokens, 35);
-      assert.equal(today.totalTokens, 840);
+      assert.equal(today.promptTokens, 800);
+      assert.equal(today.completionTokens, 160);
+      assert.equal(today.cacheHitTokens, 320);
+      assert.equal(today.reasoningTokens, 40);
+      assert.equal(today.totalTokens, 960);
       assert.equal(today.models.length, 1);
       assert.deepEqual(today.models[0], {
         model: 'server-model-a',
-        requests: 7,
-        promptTokens: 700,
-        completionTokens: 140,
-        cacheHitTokens: 280,
-        reasoningTokens: 35,
-        totalTokens: 840,
+        requests: 8,
+        promptTokens: 800,
+        completionTokens: 160,
+        cacheHitTokens: 320,
+        reasoningTokens: 40,
+        totalTokens: 960,
         estimatedRequests: 0,
       });
-      assert.match(String(statusBarItem.tooltip), /本机今日：840 tokens/);
+      assert.match(String(statusBarItem.tooltip), /本机今日：960 tokens/);
 
       const records = state.usage.records as any[];
-      assert.equal(records.length, 7);
+      assert.equal(records.length, 8);
       for (const record of records) {
         assert.equal(record.model, 'server-model-a');
         assert.equal(record.status, 'completed');
@@ -1041,8 +1074,8 @@ test('extension integrates manage commands, model catalog and chat streaming', a
       assert.equal(liveRecord.totalTokens, liveRecord.promptTokens + liveRecord.completionTokens);
       assert.equal(typeof liveRecord.ttftMs, 'number');
       assert.equal(typeof liveRecord.durationMs, 'number');
-      assert.equal(liveState.usage.today.requests, 7);
-      assert.equal(liveState.usage.records.length, 8);
+      assert.equal(liveState.usage.today.requests, 8);
+      assert.equal(liveState.usage.records.length, 9);
 
       releaseSlow();
       await pending;
@@ -1071,9 +1104,9 @@ test('extension integrates manage commands, model catalog and chat streaming', a
       assert.ok(finalRecord.durationMs >= 0);
       assert.equal(typeof finalRecord.outputSpeed, 'number');
       assert.ok(finalRecord.outputSpeed > 0);
-      assert.equal(finalState.usage.today.requests, 8);
-      assert.equal(finalState.usage.today.totalTokens, 960);
-      assert.equal(finalState.usage.records.length, 8);
+      assert.equal(finalState.usage.today.requests, 9);
+      assert.equal(finalState.usage.today.totalTokens, 1080);
+      assert.equal(finalState.usage.records.length, 9);
       assert.equal(progress.parts.length, 2);
       responseKind = 'simple';
     });

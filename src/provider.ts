@@ -148,6 +148,9 @@ export class OcgaChatModelProvider
         onReasoning: (text) => {
           streamingReasoning += text;
           reportLiveEstimate();
+          if (reasoningEffort !== 'none' && !token.isCancellationRequested) {
+            reportThinkingPart(progress, text);
+          }
         },
         onToolCallDelta: (text) => {
           streamingToolCalls += text;
@@ -332,6 +335,41 @@ function estimateRequestPromptTokens(
     }
   }
   return total;
+}
+
+interface LanguageModelThinkingPartConstructor {
+  new (
+    value: string | string[],
+    id?: string,
+    metadata?: { readonly [key: string]: unknown },
+  ): vscode.LanguageModelResponsePart;
+}
+
+function getThinkingPartConstructor(): LanguageModelThinkingPartConstructor | undefined {
+  const candidate = (vscode as unknown as { LanguageModelThinkingPart?: unknown }).LanguageModelThinkingPart;
+  return typeof candidate === 'function'
+    ? (candidate as LanguageModelThinkingPartConstructor)
+    : undefined;
+}
+
+/**
+ * Reports model reasoning to VS Code as a thinking part so Copilot Chat can
+ * render it in a collapsible thinking section. `LanguageModelThinkingPart` is
+ * exposed at runtime by VS Code 1.150+ (proposed API); when unavailable the
+ * reasoning is simply not reported and text output is unaffected.
+ */
+function reportThinkingPart(
+  progress: vscode.Progress<vscode.LanguageModelResponsePart>,
+  text: string,
+): void {
+  if (!text) {
+    return;
+  }
+  const ThinkingPart = getThinkingPartConstructor();
+  if (!ThinkingPart) {
+    return;
+  }
+  progress.report(new ThinkingPart(text));
 }
 
 export { PROVIDER_VENDOR };

@@ -14,6 +14,11 @@
 - 今日用量按本机成功响应累计（失败与取消不计入），展示输入/输出/缓存命中/思考 Token；上游未提供 usage 时本地估算并计数；请求记录与统计保存在 `globalState`（最多保留最近 500 条请求记录）并在本地日期变化时重置。
 - 请求体添加 `stream_options.include_usage`，并在 SSE 多个分片分批返回 usage 字段时合并累计；流式请求记录通过 `onFirstChunk` 记录首包延迟。
 
+### 修复
+
+- 修复 Copilot Chat / Agent 运行过程中不显示思考过程的问题：开启思考时将上游流式 `reasoning_content` 增量上报为 `LanguageModelThinkingPart`，在界面展示可折叠的思考区域；关闭思考（`reasoningEffort: none`）或上游未返回 reasoning 时不上报，正文输出不受影响。运行时动态探测该部件类型，无需在清单声明 `enabledApiProposals`，保持 Marketplace 发布流程可用。
+- 转换 assistant 历史消息时识别并忽略思考部件，避免混入正文内容；缓存缺失时可使用历史思考内容作为 `reasoning_content` 回传兜底。
+
 ## [2026.12.18]
 
 ### 修复
