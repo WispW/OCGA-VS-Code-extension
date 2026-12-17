@@ -19,8 +19,10 @@ import type { OcgaClient } from './ocga/client';
 import { OcgaCancelledError } from './ocga/errors';
 import { assistantMessageReasoningKey, ReasoningCache } from './reasoning';
 import { estimateMessageTokens, estimateTextTokens } from './token-count';
+import { parseTokenUsage, type UsageRecorder } from './usages';
 
 const PROVIDER_VENDOR = 'ocga';
+const LIVE_ESTIMATE_INTERVAL_MS = 100;
 
 export class OcgaChatModelProvider
   implements vscode.LanguageModelChatProvider<vscode.LanguageModelChatInformation>, vscode.Disposable
@@ -35,6 +37,7 @@ export class OcgaChatModelProvider
     private readonly config: ConfigManager,
     private readonly catalog: ModelCatalog,
     private readonly client: OcgaClient,
+    private readonly usage?: UsageRecorder,
   ) {}
 
   dispose(): void {
@@ -103,18 +106,56 @@ export class OcgaChatModelProvider
       lookupMessageReasoning: (text) => this.reasoningCache.get(assistantMessageReasoningKey(text)),
     });
 
+    const promptTokensEstimate = estimateRequestPromptTokens(messages, options.tools);
     const abortController = new AbortController();
     const cancelListener = token.onCancellationRequested(() => abortController.abort());
 
+    let requestId: string | undefined;
+    let settled = false;
     try {
+      requestId = this.usage?.startRequest(upstreamModelId, { promptTokensEstimate });
+      const activeRequestId = requestId;
       let responseText = '';
+      let streamingReasoning = '';
+      let streamingToolCalls = '';
+      let lastLiveReportAt = 0;
+      const reportLiveEstimate = (): void => {
+        if (!activeRequestId) {
+          return;
+        }
+        const nowMs = Date.now();
+        if (nowMs - lastLiveReportAt < LIVE_ESTIMATE_INTERVAL_MS) {
+          return;
+        }
+        lastLiveReportAt = nowMs;
+        const completionTokens = estimateTextTokens(
+          `${responseText}${streamingReasoning}${streamingToolCalls}`,
+        );
+        const reasoningTokens = streamingReasoning ? estimateTextTokens(streamingReasoning) : 0;
+        this.usage?.updateRequest(activeRequestId, { completionTokens, reasoningTokens });
+      };
+
       const result = await this.client.streamChat({
         baseUrl,
         apiKey,
         body,
         signal: abortController.signal,
+        onFirstChunk: () => {
+          if (activeRequestId) {
+            this.usage?.updateRequest(activeRequestId, { firstChunk: true });
+          }
+        },
+        onReasoning: (text) => {
+          streamingReasoning += text;
+          reportLiveEstimate();
+        },
+        onToolCallDelta: (text) => {
+          streamingToolCalls += text;
+          reportLiveEstimate();
+        },
         onText: (text) => {
           responseText += text;
+          reportLiveEstimate();
           if (!token.isCancellationRequested) {
             progress.report(new vscode.LanguageModelTextPart(text));
           }
@@ -124,6 +165,26 @@ export class OcgaChatModelProvider
       if (token.isCancellationRequested) {
         throw new vscode.CancellationError();
       }
+      const parsedUsage = parseTokenUsage(result.usage);
+      if (parsedUsage) {
+        if (activeRequestId) {
+          this.usage?.completeRequest(activeRequestId, { usage: parsedUsage, estimated: false });
+        }
+      } else {
+        const reasoningText = result.reasoningContent || streamingReasoning;
+        const outputText = `${responseText}${reasoningText}${
+          result.toolCalls.length > 0
+            ? result.toolCalls.map((toolCall) => `${toolCall.name}${toolCall.arguments}`).join('')
+            : ''
+        }`;
+        const completionTokens = estimateTextTokens(outputText);
+        const reasoningTokens = reasoningText ? estimateTextTokens(reasoningText) : 0;
+        if (activeRequestId) {
+          this.usage?.updateRequest(activeRequestId, { completionTokens, reasoningTokens });
+          this.usage?.completeRequest(activeRequestId);
+        }
+      }
+      settled = true;
 
       if (result.reasoningContent) {
         const reasoningKeys = result.toolCalls.map((toolCall) => toolCall.id);
@@ -150,7 +211,15 @@ export class OcgaChatModelProvider
         }
       }
     } catch (error) {
-      if (token.isCancellationRequested || error instanceof OcgaCancelledError) {
+      const cancelled = token.isCancellationRequested || error instanceof OcgaCancelledError;
+      if (requestId && !settled) {
+        this.usage?.failRequest(
+          requestId,
+          cancelled ? 'cancelled' : 'failed',
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+      if (cancelled) {
         throw new vscode.CancellationError();
       }
       throw error instanceof Error ? error : new Error(String(error));
@@ -245,6 +314,24 @@ function tryGetHost(baseUrl: string): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+function estimateRequestPromptTokens(
+  messages: readonly vscode.LanguageModelChatRequestMessage[],
+  tools: readonly vscode.LanguageModelChatTool[] | undefined,
+): number {
+  let total = 0;
+  for (const message of messages) {
+    total += estimateMessageTokens(message);
+  }
+  if (tools && tools.length > 0) {
+    try {
+      total += estimateTextTokens(JSON.stringify(tools));
+    } catch {
+      // Ignore non-serializable tool definitions.
+    }
+  }
+  return total;
 }
 
 export { PROVIDER_VENDOR };

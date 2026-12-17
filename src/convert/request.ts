@@ -38,6 +38,7 @@ export function buildChatCompletionRequest(params: BuildChatRequestParams): Chat
     model: params.modelId,
     messages,
     stream: true,
+    stream_options: { include_usage: true },
   };
 
   const withTools: ChatCompletionRequestBody =

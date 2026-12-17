@@ -220,6 +220,7 @@ test('builds request with tools, tool mode and reasoning settings', () => {
 
   assert.equal(body.model, 'deepseek-v4.1-flash-fast');
   assert.equal(body.stream, true);
+  assert.deepEqual(body.stream_options, { include_usage: true });
   assert.equal(body.tool_choice, 'required');
   assert.equal(body.reasoning_effort, 'max');
   assert.equal(body.thinking, undefined);

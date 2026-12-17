@@ -100,6 +100,20 @@ async function flushAsync(): Promise<void> {
   await new Promise<void>((resolve) => setImmediate(resolve));
 }
 
+async function waitFor(
+  predicate: () => boolean,
+  description: string,
+  timeoutMs = 2000,
+): Promise<void> {
+  const startedAt = Date.now();
+  while (!predicate()) {
+    if (Date.now() - startedAt > timeoutMs) {
+      throw new Error(`Timed out waiting for ${description}`);
+    }
+    await new Promise<void>((resolve) => setTimeout(resolve, 5));
+  }
+}
+
 function readBody(request: IncomingMessage): Promise<string> {
   return new Promise((resolve, reject) => {
     let data = '';
@@ -340,18 +354,18 @@ test('extension integrates manage commands, model catalog and chat streaming', a
     extension: { packageJSON: { version: '2026.12.17' } },
   });
 
-  assert.deepEqual([...registeredCommands.keys()].sort(), ['ocga.manage', 'ocga.updateModels']);
+  assert.deepEqual([...registeredCommands.keys()].sort(), ['ocga.manage', 'ocga.stats', 'ocga.updateModels']);
   assert.ok(provider, 'language model provider should be registered');
 
   await flushAsync();
   assert.equal(statusBarItems.length, 1);
   const statusBarItem = statusBarItems[0];
   assert.equal(statusBarItem.id, 'ocga.status');
-  assert.equal(statusBarItem.alignment, 1);
-  assert.equal(statusBarItem.command, 'ocga.manage');
+  assert.equal(statusBarItem.alignment, 2);
+  assert.equal(statusBarItem.command, 'ocga.stats');
   assert.equal(statusBarItem.visible, true);
   assert.match(String(statusBarItem.text), /OCGA/);
-  assert.match(String(statusBarItem.tooltip), /点击打开配置面板/);
+  assert.match(String(statusBarItem.tooltip), /点击打开统计面板/);
   assert.equal(statusBarItem.backgroundColor?.id, 'statusBarItem.warningBackground');
 
   let changeEvents = 0;
@@ -382,7 +396,46 @@ test('extension integrates manage commands, model catalog and chat streaming', a
   };
 
   const capturedRequests: CapturedChatRequest[] = [];
-  let responseKind: 'tool' | 'final' | 'simple' | 'plainReasoning' = 'tool';
+  let responseKind: 'tool' | 'final' | 'simple' | 'plainReasoning' | 'slow' = 'tool';
+  let releaseSlowStream: (() => void) | undefined;
+  const releaseSlow = (): void => {
+    const resolve = releaseSlowStream;
+    releaseSlowStream = undefined;
+    if (resolve) {
+      resolve();
+    }
+  };
+  let quotaMode: 'limited' | 'unlimited' = 'limited';
+  const limitedQuota = {
+    object: 'usage',
+    key: { id: 'key_21ebbe71-66a3-4365-aa5b-8fc1509382a4', name: '伏豪+17383224328' },
+    daily: {
+      usedTokens: 15760,
+      limitTokens: 100000000,
+      remainingTokens: 99984240,
+      remainingPercent: 99.98,
+      unlimited: false,
+      windowStart: 1797436800000,
+      resetsAt: 1797523200000,
+      secondsUntilReset: 5677,
+    },
+    sampledAt: 1797517523571,
+  };
+  const unlimitedQuota = {
+    object: 'usage',
+    key: { id: 'key_a8e24e79-ca3c-4404-a09d-b768dcae1199', name: '侯耀东' },
+    daily: {
+      usedTokens: 387366173,
+      limitTokens: null,
+      remainingTokens: null,
+      remainingPercent: 100,
+      unlimited: true,
+      windowStart: 1797436800000,
+      resetsAt: 1797523200000,
+      secondsUntilReset: 5653,
+    },
+    sampledAt: 1797517547322,
+  };
 
   const server = createServer((request, response) => {
     void (async () => {
@@ -394,6 +447,17 @@ test('extension integrates manage commands, model catalog and chat streaming', a
         }
         response.writeHead(200, { 'Content-Type': 'application/json' });
         response.end(JSON.stringify(modelsPayload));
+        return;
+      }
+
+      if (request.method === 'GET' && request.url === '/v1/usage') {
+        if (request.headers.authorization !== 'Bearer ocga_manage_key') {
+          response.writeHead(401, { 'Content-Type': 'application/json' });
+          response.end(JSON.stringify({ error: { message: 'Missing API key', code: 'invalid_api_key' } }));
+          return;
+        }
+        response.writeHead(200, { 'Content-Type': 'application/json' });
+        response.end(JSON.stringify(quotaMode === 'limited' ? limitedQuota : unlimitedQuota));
         return;
       }
 
@@ -447,9 +511,24 @@ test('extension integrates manage commands, model catalog and chat streaming', a
         } else if (responseKind === 'plainReasoning') {
           send({ choices: [{ delta: { reasoning_content: 'plain thinking' } }] });
           send({ choices: [{ delta: { content: 'plain final answer' }, finish_reason: 'stop' }] });
+        } else if (responseKind === 'slow') {
+          send({ choices: [{ delta: { content: 'live ' } }] });
+          await new Promise<void>((resolve) => {
+            releaseSlowStream = resolve;
+          });
+          send({ choices: [{ delta: { content: 'done' }, finish_reason: 'stop' }] });
         } else {
           send({ choices: [{ delta: { content: 'simple answer' }, finish_reason: 'stop' }] });
         }
+        send({ choices: [], usage: { prompt_tokens: 100 } });
+        send({
+          choices: [],
+          usage: {
+            completion_tokens: 20,
+            prompt_cache_hit_tokens: 40,
+            completion_tokens_details: { reasoning_tokens: 5 },
+          },
+        });
         response.write('data: [DONE]\n\n');
         response.end();
         return;
@@ -488,9 +567,18 @@ test('extension integrates manage commands, model catalog and chat streaming', a
       await vscodeMock.commands.executeCommand('ocga.manage');
       assert.equal(webviewPanels.length, 1);
       const panel = webviewPanels[0];
-      assert.equal(panel.title, 'OCGA 配置');
-      assert.equal(panel.viewType, 'ocga.config');
+      assert.equal(panel.title, 'OCGA');
+      assert.equal(panel.viewType, 'ocga.panel');
       assert.match(panel.webview.html, /OCGA 配置/);
+      assert.match(panel.webview.html, /今日用量/);
+      assert.match(panel.webview.html, /请求记录/);
+      assert.match(panel.webview.html, /id="view-stats"/);
+      assert.match(panel.webview.html, /id="view-settings"/);
+      assert.match(panel.webview.html, /id="btn-open-settings"/);
+      assert.match(panel.webview.html, /id="btn-back-stats"/);
+      assert.match(panel.webview.html, /id="records-body"/);
+      assert.match(panel.webview.html, /id="records-summary"/);
+      assert.match(panel.webview.html, /id="btn-records-more"/);
       assert.match(panel.webview.html, /id="base-url"/);
       assert.match(panel.webview.html, /id="api-key"/);
       assert.doesNotMatch(panel.webview.html, /id="reasoning-effort"/);
@@ -511,10 +599,15 @@ test('extension integrates manage commands, model catalog and chat streaming', a
 
       await panel.send({ type: 'ready' });
       const initialState = panel.postedMessages.filter((message: any) => message.type === 'state').at(-1).state;
+      assert.equal(initialState.view, 'settings');
       assert.equal(initialState.baseUrl, '');
       assert.equal(initialState.hasApiKey, false);
       assert.equal('reasoningEffort' in initialState, false);
       assert.deepEqual(initialState.catalog, { source: 'default', models: [] });
+      assert.equal(initialState.usage.today.requests, 0);
+      assert.equal(initialState.usage.today.totalTokens, 0);
+      assert.equal(initialState.usage.quota.status, 'idle');
+      assert.deepEqual(initialState.usage.records, []);
 
       await panel.send({
         type: 'save',
@@ -593,6 +686,39 @@ test('extension integrates manage commands, model catalog and chat streaming', a
         .at(-1);
       assert.equal(emptyBaseUpdateNotice.level, 'success');
       assert.match(emptyBaseUpdateNotice.message, /模型列表已更新/);
+    });
+
+    await t.test('stats panel and status bar show quota and local usage', async () => {
+      const panel = webviewPanels[0];
+
+      await waitFor(() => String(statusBarItem.text).startsWith('$(graph) 99.98%'), 'limited quota status bar');
+      assert.equal(statusBarItem.text, '$(graph) 99.98% · 15.8K');
+      assert.match(String(statusBarItem.tooltip), /剩余额度：99\.98%/);
+      assert.match(String(statusBarItem.tooltip), /已用 Token：15,760 \/ 100,000,000/);
+      assert.match(String(statusBarItem.tooltip), /本机今日：0 tokens/);
+      assert.equal(statusBarItem.backgroundColor, undefined);
+
+      await panel.send({ type: 'setView', view: 'stats' });
+      const stateAfterSetView = panel.postedMessages
+        .filter((message: any) => message.type === 'state')
+        .at(-1).state;
+      assert.equal(stateAfterSetView.view, 'stats');
+      assert.equal(stateAfterSetView.usage.quota.status, 'ready');
+      assert.equal(stateAfterSetView.usage.quota.quota.unlimited, false);
+      assert.equal(stateAfterSetView.usage.quota.quota.remainingPercent, 99.98);
+      assert.equal(stateAfterSetView.usage.quota.quota.usedTokens, 15760);
+
+      quotaMode = 'unlimited';
+      await panel.send({ type: 'refreshQuota' });
+      await waitFor(() => statusBarItem.text === '$(graph) 387.4M', 'unlimited quota status bar');
+      const unlimitedState = panel.postedMessages
+        .filter((message: any) => message.type === 'state')
+        .at(-1).state;
+      assert.equal(unlimitedState.usage.quota.status, 'ready');
+      assert.equal(unlimitedState.usage.quota.quota.unlimited, true);
+      assert.equal(unlimitedState.usage.quota.quota.limitTokens, null);
+      assert.equal(unlimitedState.usage.quota.quota.usedTokens, 387366173);
+      assert.match(String(statusBarItem.tooltip), /当前 Key 无每日额度限制/);
     });
 
     await t.test('updateModels command and panel action manually sync and cache /v1/models', async () => {
@@ -811,6 +937,145 @@ test('extension integrates manage commands, model catalog and chat streaming', a
       assert.equal(request.body.reasoning_effort, 'high');
       assert.equal(request.body.thinking, undefined);
       assert.equal(request.body.service_tier, undefined);
+    });
+
+    await t.test('today usage stats aggregate successful response usage', async () => {
+      const panel = webviewPanels[0];
+      await panel.send({ type: 'refresh' });
+      const state = panel.postedMessages
+        .filter((message: any) => message.type === 'state')
+        .at(-1).state;
+      const today = state.usage.today;
+      assert.equal(today.date.length, 10);
+      assert.equal(today.requests, 7);
+      assert.equal(today.estimatedRequests, 0);
+      assert.equal(today.promptTokens, 700);
+      assert.equal(today.completionTokens, 140);
+      assert.equal(today.cacheHitTokens, 280);
+      assert.equal(today.reasoningTokens, 35);
+      assert.equal(today.totalTokens, 840);
+      assert.equal(today.models.length, 1);
+      assert.deepEqual(today.models[0], {
+        model: 'server-model-a',
+        requests: 7,
+        promptTokens: 700,
+        completionTokens: 140,
+        cacheHitTokens: 280,
+        reasoningTokens: 35,
+        totalTokens: 840,
+        estimatedRequests: 0,
+      });
+      assert.match(String(statusBarItem.tooltip), /本机今日：840 tokens/);
+
+      const records = state.usage.records as any[];
+      assert.equal(records.length, 7);
+      for (const record of records) {
+        assert.equal(record.model, 'server-model-a');
+        assert.equal(record.status, 'completed');
+        assert.equal(record.estimated, false);
+        assert.equal(record.promptTokens, 100);
+        assert.equal(record.completionTokens, 20);
+        assert.equal(record.cacheHitTokens, 40);
+        assert.equal(record.reasoningTokens, 5);
+        assert.equal(record.totalTokens, 120);
+        assert.equal(typeof record.startedAt, 'number');
+        assert.equal(typeof record.finishedAt, 'number');
+        assert.equal(typeof record.ttftMs, 'number');
+        assert.equal(typeof record.durationMs, 'number');
+      }
+
+      // The stats view action switches back to settings within the same panel.
+      await panel.send({ type: 'setView', view: 'settings' });
+      const settingsState = panel.postedMessages
+        .filter((message: any) => message.type === 'state')
+        .at(-1).state;
+      assert.equal(settingsState.view, 'settings');
+      await vscodeMock.commands.executeCommand('ocga.stats');
+      await waitFor(
+        () =>
+          panel.postedMessages
+            .filter((message: any) => message.type === 'state')
+            .at(-1)?.state?.view === 'stats',
+        'stats command switches view',
+      );
+      const statsState = panel.postedMessages
+        .filter((message: any) => message.type === 'state')
+        .at(-1).state;
+      assert.equal(statsState.view, 'stats');
+    });
+
+    await t.test('streaming requests appear live in records and settle with real usage', async () => {
+      const panel = webviewPanels[0];
+      await panel.send({ type: 'setView', view: 'stats' });
+      const model = (await provider.provideLanguageModelChatInformation({ silent: true }, createToken()))[0];
+
+      responseKind = 'slow';
+      releaseSlowStream = undefined;
+      const progress = createProgress();
+      const pending = provider.provideLanguageModelChatResponse(
+        model,
+        [{ role: 1, content: [{ value: 'record this stream live' }] }],
+        { toolMode: 1 },
+        progress,
+        createToken(),
+      );
+
+      await waitFor(() => typeof releaseSlowStream === 'function', 'slow response to start streaming');
+      await waitFor(() => {
+        const lastState = panel.postedMessages
+          .filter((message: any) => message.type === 'state')
+          .at(-1)?.state;
+        const record = lastState?.usage?.records?.[0];
+        return Boolean(record && record.status === 'streaming' && record.completionTokens > 0);
+      }, 'live streaming record in panel state');
+
+      const liveState = panel.postedMessages
+        .filter((message: any) => message.type === 'state')
+        .at(-1).state;
+      const liveRecord = liveState.usage.records[0];
+      assert.equal(liveRecord.status, 'streaming');
+      assert.equal(liveRecord.model, 'server-model-a');
+      assert.equal(liveRecord.estimated, true);
+      assert.ok(liveRecord.promptTokens > 0);
+      assert.ok(liveRecord.completionTokens > 0);
+      assert.equal(liveRecord.totalTokens, liveRecord.promptTokens + liveRecord.completionTokens);
+      assert.equal(typeof liveRecord.ttftMs, 'number');
+      assert.equal(typeof liveRecord.durationMs, 'number');
+      assert.equal(liveState.usage.today.requests, 7);
+      assert.equal(liveState.usage.records.length, 8);
+
+      releaseSlow();
+      await pending;
+      await waitFor(() => {
+        const lastState = panel.postedMessages
+          .filter((message: any) => message.type === 'state')
+          .at(-1)?.state;
+        const record = lastState?.usage?.records?.[0];
+        return Boolean(record && record.status === 'completed');
+      }, 'completed streaming record in panel state');
+
+      const finalState = panel.postedMessages
+        .filter((message: any) => message.type === 'state')
+        .at(-1).state;
+      const finalRecord = finalState.usage.records[0];
+      assert.equal(finalRecord.status, 'completed');
+      assert.equal(finalRecord.estimated, false);
+      assert.equal(finalRecord.promptTokens, 100);
+      assert.equal(finalRecord.completionTokens, 20);
+      assert.equal(finalRecord.cacheHitTokens, 40);
+      assert.equal(finalRecord.reasoningTokens, 5);
+      assert.equal(finalRecord.totalTokens, 120);
+      assert.equal(typeof finalRecord.ttftMs, 'number');
+      assert.ok(finalRecord.ttftMs >= 0);
+      assert.equal(typeof finalRecord.durationMs, 'number');
+      assert.ok(finalRecord.durationMs >= 0);
+      assert.equal(typeof finalRecord.outputSpeed, 'number');
+      assert.ok(finalRecord.outputSpeed > 0);
+      assert.equal(finalState.usage.today.requests, 8);
+      assert.equal(finalState.usage.today.totalTokens, 960);
+      assert.equal(finalState.usage.records.length, 8);
+      assert.equal(progress.parts.length, 2);
+      responseKind = 'simple';
     });
   } finally {
     server.closeAllConnections();
