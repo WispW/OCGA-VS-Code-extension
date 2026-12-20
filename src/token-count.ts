@@ -543,6 +543,9 @@ function countValueTokens(value: unknown, depth: number): number {
   if (binaryLength > 0) {
     return estimateNonImageBinaryTokens(binaryLength);
   }
+  if (depth >= MAX_OBJECT_DEPTH) {
+    return 0;
+  }
   if (Array.isArray(value)) {
     let total = 0;
     for (const item of value) {
@@ -551,9 +554,6 @@ function countValueTokens(value: unknown, depth: number): number {
     return total;
   }
   if (!isRecord(value)) {
-    return 0;
-  }
-  if (depth >= MAX_OBJECT_DEPTH) {
     return 0;
   }
   if (isDataPartLike(value)) {

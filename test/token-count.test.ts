@@ -82,6 +82,12 @@ test('incremental estimator matches whole-text estimates across chunks', () => {
   assert.equal(estimator.value(), estimateTextTokens(joined));
   assert.equal(new IncrementalTokenEstimator().add(''), 0);
 
+  let deeplyNested: unknown = 'deep';
+  for (let index = 0; index < 50_000; index += 1) {
+    deeplyNested = [deeplyNested];
+  }
+  assert.equal(estimatePartsTokens([deeplyNested]), 0);
+
   configureTokenizerRanks(RANKS_PATH);
   try {
     const tokenizerEstimator = new IncrementalTokenEstimator();
