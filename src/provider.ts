@@ -18,7 +18,12 @@ import {
 import type { OcgaClient } from './ocga/client';
 import { OcgaCancelledError } from './ocga/errors';
 import { assistantMessageReasoningKey, ReasoningCache } from './reasoning';
-import { estimateMessageTokens, estimateTextTokens, IncrementalTokenEstimator } from './token-count';
+import {
+  estimateMessageTokens,
+  estimateTextTokens,
+  IncrementalTokenEstimator,
+  PromptTokenEstimator,
+} from './token-count';
 import { parseTokenUsage, type UsageRecorder } from './usages';
 
 const PROVIDER_VENDOR = 'ocga';
@@ -31,6 +36,7 @@ export class OcgaChatModelProvider
   readonly onDidChangeLanguageModelChatInformation = this.changeEmitter.event;
 
   private readonly reasoningCache = new ReasoningCache();
+  private readonly promptTokenEstimator = new PromptTokenEstimator();
   private hasPromptedUnconfigured = false;
 
   constructor(
@@ -106,7 +112,7 @@ export class OcgaChatModelProvider
       lookupMessageReasoning: (text) => this.reasoningCache.get(assistantMessageReasoningKey(text)),
     });
 
-    const promptTokensEstimate = estimateRequestPromptTokens(messages, options.tools);
+    const promptEstimate = this.promptTokenEstimator.estimate(body);
     const abortController = new AbortController();
     const cancelListener = token.onCancellationRequested(() => abortController.abort());
 
@@ -114,7 +120,7 @@ export class OcgaChatModelProvider
     let settled = false;
     try {
       requestId = this.usage?.startRequest(upstreamModelId, {
-        promptTokensEstimate,
+        promptTokensEstimate: promptEstimate.tokens,
         ...(reasoningEffort ? { effort: reasoningEffort } : {}),
       });
       const activeRequestId = requestId;
@@ -180,6 +186,7 @@ export class OcgaChatModelProvider
       }
       const parsedUsage = parseTokenUsage(result.usage);
       if (parsedUsage) {
+        this.promptTokenEstimator.remember(promptEstimate.snapshot, parsedUsage.promptTokens);
         if (activeRequestId) {
           this.usage?.completeRequest(activeRequestId, { usage: parsedUsage, estimated: false });
         }
@@ -327,24 +334,6 @@ function tryGetHost(baseUrl: string): string | undefined {
   } catch {
     return undefined;
   }
-}
-
-function estimateRequestPromptTokens(
-  messages: readonly vscode.LanguageModelChatRequestMessage[],
-  tools: readonly vscode.LanguageModelChatTool[] | undefined,
-): number {
-  let total = 0;
-  for (const message of messages) {
-    total += estimateMessageTokens(message);
-  }
-  if (tools && tools.length > 0) {
-    try {
-      total += estimateTextTokens(JSON.stringify(tools));
-    } catch {
-      // Ignore non-serializable tool definitions.
-    }
-  }
-  return total;
 }
 
 interface LanguageModelThinkingPartConstructor {
