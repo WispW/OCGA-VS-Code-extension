@@ -2,6 +2,13 @@
 
 版本号按 `YYYY.M.N` 命名（年.月.当月第几个版本）；`-testN` 后缀是同一版本的测试包，不单独记录。
 
+## [2027.1.4]
+
+### 修复
+
+- 兼容 Agents 窗口：通过 `vscode.workspace.isAgentManaged` 识别 agent-managed workspace。Agents 窗口是本地窗口（`vscode.env.remoteName` 为空）但会话运行在 agent host 中，此前被误判为本地环境，面板不显示“远端 Copilot Harness”入口且配置命令拒绝写入 Custom Endpoint；现与远程窗口同等处理，可正常生成 Custom Endpoint 分组并启用相关设置。本地编辑器窗口仍保留重复配置检查与一键移除逻辑。
+- WSL / 容器会话的代理连接提示：当活动工作区为 WSL / Dev Container 且 `http.useLocalProxyConfiguration` 未关闭时，`OCGA: 配置远端 Copilot Harness` 的提示会说明代理转发可能导致 `Could not connect to provider`，并提供“关闭本机代理转发”操作（将 `http.useLocalProxyConfiguration` 设为 `false` 后重新加载窗口）。README 补充对应排查说明。
+
 ## [2027.1.3]
 
 ### 新增

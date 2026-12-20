@@ -7,7 +7,7 @@ OCGA 是**信息技术探索者社**内部使用的 VS Code 模型提供商扩�
 ## 功能介绍
 
 - **模型提供商接入**：作为 VS Code 稳定版语言模型提供商（vendor `ocga`）注册，模型直接出现在 VS Code / Copilot Chat 的模型选择器中。
-- **远端 Copilot Harness 支持**：可通过配置面板中的“配置远端 Copilot Harness”按钮或命令 `OCGA: 配置远端 Copilot Harness`，将当前模型同步为 VS Code 内置 Custom Endpoint 配置（API Key 保存在 VS Code 安全存储），用于 Remote-SSH / WSL / Dev Containers 下的 Copilot Harness；详见下文“远端 Copilot Harness”。
+- **远端 Copilot Harness 支持**：可通过配置面板中的“配置远端 Copilot Harness”按钮或命令 `OCGA: 配置远端 Copilot Harness`，将当前模型同步为 VS Code 内置 Custom Endpoint 配置（API Key 保存在 VS Code 安全存储），用于 Remote-SSH / WSL / Dev Containers 或 Agents 窗口下的 Copilot Harness；详见下文“远端 Copilot Harness”。
 - **BYOK 配置**：服务地址由成员自行填写，成员 API Key 仅保存在 VS Code 安全存储（`SecretStorage`）中；扩展不内置任何服务地址或共享密钥。
 - **统一面板与状态栏入口**：右下角状态栏显示今日剩余额度（有额度 Key）或今日已用 Token，点击始终打开统计面板；面板内右上角可切换到配置视图，也可通过命令 `OCGA: 打开配置面板` 直接进入配置。未配置时统计视图会引导前往配置。
 - **配置入口与面板**：配置视图中可填写仅用户级的服务地址与保存在 `SecretStorage` 的 API Key、测试连接、手动更新模型列表、配置远端 Copilot Harness、清除配置，并查看当前模型列表与能力。
@@ -25,7 +25,7 @@ OCGA 是**信息技术探索者社**内部使用的 VS Code 模型提供商扩�
 
 ## 远端 Copilot Harness
 
-在 Remote-SSH / WSL / Dev Containers 窗口中使用 Copilot Harness（agent host）时，VS Code 不会把第三方 `registerLanguageModelChatProvider`（vendor `ocga`）模型转发给远端 agent host。此时可改用 VS Code 内置的 Custom Endpoint。扩展通过 `vscode.env.remoteName` 判断当前是否运行在远程环境，面板入口与配置命令只在远程窗口生效：
+在 Remote-SSH / WSL / Dev Containers 窗口或 Agents 窗口中使用 Copilot Harness（agent host）时，VS Code 不会把第三方 `registerLanguageModelChatProvider`（vendor `ocga`）模型转发给远端 / agent host。此时可改用 VS Code 内置的 Custom Endpoint。扩展通过 `vscode.env.remoteName` 判断远程窗口，并通过 `vscode.workspace.isAgentManaged` 识别 Agents 窗口（Agents 窗口本身是本地窗口，`remoteName` 为空，但会话运行在 agent host 中，同样需要 Custom Endpoint），面板入口与配置命令在这两类窗口生效：
 
 1. 在扩展中完成服务地址与 API Key 配置；如需最新模型能力，可先运行 `OCGA: 更新模型列表`。
 2. 在配置面板的“远端 Copilot Harness”卡片中点击“配置远端 Copilot Harness”，或运行命令 `OCGA: 配置远端 Copilot Harness`。扩展会通过 VS Code 的语言模型配置写入 `vendor: "customendpoint"` 的 `OCGA` 分组，并自动启用所需的两项设置：
@@ -43,7 +43,9 @@ OCGA 是**信息技术探索者社**内部使用的 VS Code 模型提供商扩�
 - Custom Endpoint 只透传 `reasoning_effort`，无法表达扩展中“关闭思考”对应的 `thinking.type=disabled`，因此同步时已从 `supportsReasoningEffort` 中排除 `none`。
 - VS Code 模型选择器会按 `<id>` / `<id>-fast` 规则配对速度变体，`deepseek-v4.1-flash` 与 `deepseek-v4.1-flash-fast` 可能显示为同一模型的“标准 / 快速”选项；两者仍分别以真实模型 ID 请求 OCGA。
 - 修改扩展中的 API Key 或模型列表后，请先在 `Chat: Manage Language Models`（或 `chatLanguageModels.json`）中删除旧的 `OCGA` 分组，再重新运行同步命令。
-- `chatLanguageModels.json` 是本地用户级配置，会在本地与远端窗口之间共享：远端配置生成的 `OCGA` 分组在本地窗口中会与扩展自身的 `OCGA` 模型并列出现。在本地窗口运行 `OCGA: 配置远端 Copilot Harness` 时不会新增配置，若检测到已有 `OCGA` 自定义端点分组会提示移除重复配置（移除后如需远端使用，请在远端窗口重新运行配置命令）。
+- `chatLanguageModels.json` 是本地用户级配置，会在本地与远端窗口之间共享：远端配置生成的 `OCGA` 分组在本地编辑器窗口中会与扩展自身的 `OCGA` 模型并列出现。在本地编辑器窗口运行 `OCGA: 配置远端 Copilot Harness` 时不会新增配置，若检测到已有 `OCGA` 自定义端点分组会提示移除重复配置（移除后如需远端使用，请在远端窗口或 Agents 窗口重新运行配置命令）。
+- Agents 窗口在 `vscode.env.remoteName` 为空时也会显示“远端 Copilot Harness”入口并允许写入 Custom Endpoint，因为其 agent host 会话同样无法使用扩展提供的 `ocga` 模型；如需清理本地编辑器窗口的重复分组，请回到本地编辑器窗口运行配置命令。
+- 若在 Agents 窗口的 WSL / Dev Container 会话中提示 `Could not connect to provider at <baseUrl>`：VS Code 1.151 会把本机系统代理（如 `127.0.0.1:7897`）转发给 WSL / 容器内的 agent host，而 WSL / 容器内通常无法访问这个回环地址。可运行 `OCGA: 配置远端 Copilot Harness` 后点击提示中的“关闭本机代理转发”，或在用户设置中设置 `"http.useLocalProxyConfiguration": false` 并重新加载窗口（VS Code main 已通过 #353625 修复，1.151.1 尚未包含）；若代理在 WSL / 容器内可达（例如开启 WSL 镜像网络），可保持开启。
 
 ## 内部说明
 

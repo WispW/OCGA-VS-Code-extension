@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import * as vscode from 'vscode';
 import { validateAndNormalizeBaseUrl } from './base-url';
-import type { ConfigManager } from './config';
+import { requiresCopilotHarnessConfig, type ConfigManager } from './config';
 import { parseModelsResponse, type ModelCatalog, type StoredModelInfo } from './models';
 import type { OcgaClient } from './ocga/client';
 import type { OcgaChatModelProvider } from './provider';
@@ -27,7 +27,7 @@ export interface ConfigPanelState {
   readonly baseUrl: string;
   readonly baseUrlError?: string;
   readonly hasApiKey: boolean;
-  /** Whether the extension host is in a remote environment (Remote-SSH / WSL / Dev Containers). */
+  /** Whether the window needs the Copilot Harness configuration (Remote-SSH / WSL / Dev Containers or the Agents window). */
   readonly isRemote: boolean;
   readonly catalog: {
     readonly source: 'cache' | 'default';
@@ -165,7 +165,7 @@ export class ConfigPanel implements vscode.Disposable {
       baseUrl,
       ...(settings.baseUrlError ? { baseUrlError: settings.baseUrlError } : {}),
       hasApiKey,
-      isRemote: Boolean(vscode.env.remoteName),
+      isRemote: requiresCopilotHarnessConfig(),
       catalog: {
         source: snapshot.source,
         ...(snapshot.fetchedAt !== undefined ? { fetchedAt: snapshot.fetchedAt } : {}),
@@ -1053,7 +1053,7 @@ function renderConfigPanelHtml(webview: vscode.Webview): string {
       <div class="card-head">
         <div>
           <h2>远端 Copilot Harness</h2>
-          <p class="muted">在 Remote-SSH / WSL / Dev Containers 的 Copilot Harness 中使用 OCGA 模型（Custom Endpoint）。</p>
+          <p class="muted">在 Remote-SSH / WSL / Dev Containers 或 Agents 窗口的 Copilot Harness 中使用 OCGA 模型（Custom Endpoint）。</p>
         </div>
       </div>
       <div id="harness-remote" hidden>

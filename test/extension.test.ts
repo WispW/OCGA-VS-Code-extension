@@ -233,6 +233,8 @@ const vscodeMock = {
     },
   },
   workspace: {
+    isAgentManaged: false as boolean,
+    workspaceFolders: undefined as Array<{ uri: { scheme: string; authority: string } }> | undefined,
     getConfiguration: (section?: string) => createConfiguration(section),
     onDidChangeConfiguration: (listener: Listener<FakeConfigChangeEvent>) => configChangeEmitter.event(listener),
   },
@@ -1525,6 +1527,79 @@ test('extension integrates manage commands, model catalog and chat streaming', a
       await vscodeMock.commands.executeCommand('ocga.configureCopilotHarness');
       assert.match(infoMessages[infoMessages.length - 1] ?? '', /无需配置远端 Copilot Harness/);
       assert.equal(addedLanguageModelGroups.length, 0);
+    });
+
+    await t.test('configureCopilotHarness configures Custom Endpoint in the Agents window', async () => {
+      addedLanguageModelGroups.length = 0;
+      existingLanguageModelGroups.clear();
+      externalCommands.length = 0;
+      infoMessageActions.length = 0;
+      infoMessageChoice = undefined;
+      warningMessageChoice = undefined;
+      vscodeMock.env.remoteName = undefined;
+      vscodeMock.workspace.isAgentManaged = true;
+      settings.delete('chat.agentHost.byokModels.enabled');
+      settings.delete('chat.agentHost.byokModels.directEndpoints.enabled');
+      const modelsPath = path.join(profileDir, 'chatLanguageModels.json');
+      const existingGroup = {
+        name: 'OCGA',
+        vendor: 'customendpoint',
+        apiKey: '${input:chat.lm.secret.test}',
+        models: [],
+      };
+      writeFileSync(modelsPath, JSON.stringify([existingGroup], undefined, '\t'), 'utf8');
+
+      await webviewPanels[0].send({ type: 'refresh' });
+      const agentsState = webviewPanels[0].postedMessages
+        .filter((message: any) => message.type === 'state')
+        .at(-1).state;
+      assert.equal(agentsState.isRemote, true);
+
+      const warningsBefore = warningMessages.length;
+      await vscodeMock.commands.executeCommand('ocga.configureCopilotHarness');
+      assert.equal(warningMessages.length, warningsBefore);
+      assert.equal(addedLanguageModelGroups.length, 1);
+      assert.equal(addedLanguageModelGroups[0].name, 'OCGA');
+      assert.equal(addedLanguageModelGroups[0].vendor, 'customendpoint');
+      assert.equal(settings.get('chat.agentHost.byokModels.enabled'), true);
+      assert.equal(settings.get('chat.agentHost.byokModels.directEndpoints.enabled'), true);
+      assert.match(infoMessages[infoMessages.length - 1] ?? '', /已添加 1 个 OCGA 模型/);
+      assert.deepEqual(JSON.parse(readFileSync(modelsPath, 'utf8')), [existingGroup]);
+      vscodeMock.workspace.isAgentManaged = false;
+    });
+
+    await t.test('configureCopilotHarness offers to disable host proxy forwarding for WSL remotes', async () => {
+      addedLanguageModelGroups.length = 0;
+      existingLanguageModelGroups.clear();
+      externalCommands.length = 0;
+      infoMessageChoice = undefined;
+      warningMessageChoice = undefined;
+      vscodeMock.env.remoteName = undefined;
+      vscodeMock.workspace.isAgentManaged = true;
+      vscodeMock.workspace.workspaceFolders = [
+        { uri: { scheme: 'vscode-remote', authority: 'wsl+Ubuntu-26.04' } },
+      ];
+      settings.delete('http.useLocalProxyConfiguration');
+
+      await vscodeMock.commands.executeCommand('ocga.configureCopilotHarness');
+      const firstMessage = infoMessages[infoMessages.length - 1] ?? '';
+      assert.match(firstMessage, /当前 WSL \/ 容器会话会经本机代理转发连接/);
+      assert.ok(infoMessageActions[infoMessageActions.length - 1]?.includes('关闭本机代理转发'));
+
+      infoMessageChoice = '关闭本机代理转发';
+      await vscodeMock.commands.executeCommand('ocga.configureCopilotHarness');
+      infoMessageChoice = undefined;
+      assert.equal(settings.get('http.useLocalProxyConfiguration'), false);
+      assert.match(infoMessages[infoMessages.length - 1] ?? '', /已关闭本机代理转发/);
+
+      await vscodeMock.commands.executeCommand('ocga.configureCopilotHarness');
+      assert.match(infoMessages[infoMessages.length - 1] ?? '', /已存在 1 个“OCGA”分组并跳过/);
+      assert.doesNotMatch(infoMessages[infoMessages.length - 1] ?? '', /本机代理转发/);
+      assert.ok(!infoMessageActions[infoMessageActions.length - 1]?.includes('关闭本机代理转发'));
+
+      vscodeMock.workspace.workspaceFolders = undefined;
+      vscodeMock.workspace.isAgentManaged = false;
+      settings.delete('http.useLocalProxyConfiguration');
     });
   } finally {
     for (const subscription of subscriptions) {

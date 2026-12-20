@@ -6,6 +6,8 @@ import {
   buildCopilotFallbackConfig,
   buildCopilotProviderGroups,
   COPILOT_API_KEY_INPUT,
+  isHostProxyForwardedRemote,
+  requiresCopilotHarness,
   resolveChatLanguageModelsPath,
 } from '../src/copilot-harness';
 import { DEFAULT_MODELS, type StoredModelInfo } from '../src/models';
@@ -14,6 +16,23 @@ test('resolves chatLanguageModels.json from extension global storage', () => {
   const profileDir = path.join(process.cwd(), 'User');
   const globalStorage = path.join(profileDir, 'globalStorage', 'wispw.ocga');
   assert.equal(resolveChatLanguageModelsPath(globalStorage), path.join(profileDir, 'chatLanguageModels.json'));
+});
+
+test('requires Copilot Harness config in remote windows and the Agents window', () => {
+  assert.equal(requiresCopilotHarness(undefined, false), false);
+  assert.equal(requiresCopilotHarness(undefined, true), true);
+  assert.equal(requiresCopilotHarness('ssh-remote', false), true);
+  assert.equal(requiresCopilotHarness('wsl', true), true);
+});
+
+test('detects remote kinds that receive the local proxy configuration', () => {
+  assert.equal(isHostProxyForwardedRemote(undefined, []), false);
+  assert.equal(isHostProxyForwardedRemote('ssh-remote', ['ssh-remote+ites-test']), false);
+  assert.equal(isHostProxyForwardedRemote(undefined, ['wsl+Ubuntu-26.04']), true);
+  assert.equal(isHostProxyForwardedRemote('wsl', []), true);
+  assert.equal(isHostProxyForwardedRemote('dev-container', []), true);
+  assert.equal(isHostProxyForwardedRemote('attached-container', []), true);
+  assert.equal(isHostProxyForwardedRemote(undefined, ['attached-container+abc']), true);
 });
 
 test('builds chat completions URL without duplicating /v1', () => {
