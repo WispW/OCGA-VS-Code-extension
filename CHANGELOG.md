@@ -2,6 +2,13 @@
 
 版本号按 `YYYY.M.N` 命名（年.月.当月第几个版本）；`-testN` 后缀是同一版本的测试包，不单独记录。
 
+## [2027.1.3]
+
+### 新增
+
+- 支持远端 Copilot Harness（Remote-SSH / WSL / Dev Containers）：新增命令 `OCGA: 配置远端 Copilot Harness` 及配置面板“远端 Copilot Harness”入口，通过 VS Code 内置 Custom Endpoint 写入 `OCGA` 模型分组（API Key 由 VS Code 安全存储，不写入 `chatLanguageModels.json` 明文），映射工具调用、图片、上下文上限与思考强度等能力，并自动启用 `chat.agentHost.byokModels.enabled` 与 `chat.agentHost.byokModels.directEndpoints.enabled` 后提示重新加载窗口；自动写入不可用时支持复制配置 JSON 回退。面板请求记录区域说明远端 Harness 调用不计入本机记录（额度面板刷新余量后包含服务端统计）。README 补充远端 Harness 配置步骤与限制说明。
+- 按 `vscode.env.remoteName` 区分本地与远程环境：本地窗口面板不再显示远端 Copilot Harness 配置按钮，配置命令也不会在本地写入 Custom Endpoint；若本地 `chatLanguageModels.json` 中已有远端生成的 `OCGA` 分组（会导致模型选择器出现重复的 OCGA 模型），命令会提示一键移除重复配置。
+
 ## [2027.1.2]
 
 ### 修复

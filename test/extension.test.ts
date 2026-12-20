@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage } from 'node:http';
 import Module, { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -147,7 +147,17 @@ interface CapturedChatRequest {
 const settings = new Map<string, unknown>();
 const secrets = new Map<string, string>();
 const registeredCommands = new Map<string, (...args: unknown[]) => unknown>();
+const addedLanguageModelGroups: any[] = [];
+const existingLanguageModelGroups = new Set<string>();
+const externalCommands: Array<{ id: string; args: unknown[] }> = [];
+let clipboardText = '';
+let addLanguageModelGroupError: Error | undefined;
+let errorMessageChoice: string | undefined;
+let warningMessageChoice: string | undefined;
+let warningMessageHook: (() => void) | undefined;
+let infoMessageChoice: string | undefined;
 const infoMessages: string[] = [];
+const infoMessageActions: string[][] = [];
 const warningMessages: string[] = [];
 const errorMessages: string[] = [];
 const configChangeEmitter = new MockEventEmitter<FakeConfigChangeEvent>();
@@ -157,7 +167,7 @@ const webviewPanels: any[] = [];
 
 let provider: any;
 
-function createConfiguration(section: string) {
+function createConfiguration(section = '') {
   return {
     get<T>(key: string, defaultValue?: T): T | undefined {
       return settings.has(key) ? (settings.get(key) as T) : defaultValue;
@@ -168,7 +178,7 @@ function createConfiguration(section: string) {
       } else {
         settings.set(key, value);
       }
-      const full = `${section}.${key}`;
+      const full = section ? `${section}.${key}` : key;
       configChangeEmitter.fire({
         affectsConfiguration: (requested: string) =>
           requested === full || full.startsWith(`${requested}.`) || requested.startsWith(`${full}.`),
@@ -209,27 +219,37 @@ const vscodeMock = {
   StatusBarAlignment: { Left: 1, Right: 2 },
   ViewColumn: { Active: -1 },
   ThemeColor: MockThemeColor,
+  env: {
+    remoteName: undefined as string | undefined,
+    clipboard: {
+      writeText: async (value: string) => {
+        clipboardText = value;
+      },
+    },
+  },
   Uri: {
     joinPath(base: { path?: string; fsPath?: string }, ...parts: string[]) {
       return { path: [base.path ?? base.fsPath ?? '', ...parts].join('/') };
     },
   },
   workspace: {
-    getConfiguration: (section: string) => createConfiguration(section),
+    getConfiguration: (section?: string) => createConfiguration(section),
     onDidChangeConfiguration: (listener: Listener<FakeConfigChangeEvent>) => configChangeEmitter.event(listener),
   },
   window: {
     showInformationMessage: async (...args: unknown[]) => {
       infoMessages.push(String(args[0]));
-      return undefined;
+      infoMessageActions.push(args.slice(1).map(String));
+      return infoMessageChoice;
     },
     showWarningMessage: async (...args: unknown[]) => {
       warningMessages.push(String(args[0]));
-      return undefined;
+      warningMessageHook?.();
+      return warningMessageChoice;
     },
     showErrorMessage: async (...args: unknown[]) => {
       errorMessages.push(String(args[0]));
-      return undefined;
+      return errorMessageChoice;
     },
     createStatusBarItem: (id: string, alignment?: number, priority?: number) => {
       const item: any = { id, alignment, priority, visible: false, disposed: false };
@@ -313,6 +333,30 @@ const vscodeMock = {
       return { dispose: () => registeredCommands.delete(id) };
     },
     async executeCommand(id: string, ...args: unknown[]): Promise<unknown> {
+      if (id === 'lm.addLanguageModelsProviderGroup') {
+        if (addLanguageModelGroupError) {
+          throw addLanguageModelGroupError;
+        }
+        const group = args[0] as { name?: string; vendor?: string };
+        const key = `${group?.vendor}:${group?.name}`;
+        if (existingLanguageModelGroups.has(key)) {
+          throw new Error(
+            `Language model group with name ${group?.name} already exists for vendor ${group?.vendor}`,
+          );
+        }
+        existingLanguageModelGroups.add(key);
+        addedLanguageModelGroups.push(group);
+        return group;
+      }
+      if (
+        id === 'workbench.action.openSettings' ||
+        id === 'workbench.action.chat.manage' ||
+        id === 'workbench.action.openLanguageModelsJson' ||
+        id === 'workbench.action.reloadWindow'
+      ) {
+        externalCommands.push({ id, args });
+        return undefined;
+      }
       const callback = registeredCommands.get(id);
       if (!callback) {
         throw new Error(`Command not found: ${id}`);
@@ -329,6 +373,7 @@ const vscodeMock = {
       provider = modelProvider;
       return { dispose: () => undefined };
     },
+    selectChatModels: async () => [],
   },
 };
 
@@ -356,7 +401,9 @@ try {
 
 test('extension integrates manage commands, model catalog and chat streaming', async (t) => {
   const globalState = new FakeMemento();
-  const storageDir = mkdtempSync(path.join(tmpdir(), 'ocga-extension-storage-'));
+  const profileDir = mkdtempSync(path.join(tmpdir(), 'ocga-profile-'));
+  const storageDir = path.join(profileDir, 'globalStorage', 'wispw.ocga');
+  mkdirSync(storageDir, { recursive: true });
   const pad2 = (value: number) => String(value).padStart(2, '0');
   const formatLocalDate = (date: Date) =>
     `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
@@ -439,7 +486,12 @@ test('extension integrates manage commands, model catalog and chat streaming', a
     extension: { packageJSON: { version: '2026.12.17' } },
   });
 
-  assert.deepEqual([...registeredCommands.keys()].sort(), ['ocga.manage', 'ocga.stats', 'ocga.updateModels']);
+  assert.deepEqual([...registeredCommands.keys()].sort(), [
+    'ocga.configureCopilotHarness',
+    'ocga.manage',
+    'ocga.stats',
+    'ocga.updateModels',
+  ]);
   assert.ok(provider, 'language model provider should be registered');
 
   await flushAsync();
@@ -676,6 +728,10 @@ test('extension integrates manage commands, model catalog and chat streaming', a
       );
       assert.match(panel.webview.html, /id="base-url"/);
       assert.match(panel.webview.html, /id="api-key"/);
+      assert.match(panel.webview.html, /id="btn-configure-harness"/);
+      assert.match(panel.webview.html, /id="harness-remote"/);
+      assert.match(panel.webview.html, /id="harness-local"/);
+      assert.match(panel.webview.html, /远端 Copilot Harness/);
       assert.doesNotMatch(panel.webview.html, /id="reasoning-effort"/);
       assert.match(panel.webview.html, /Configure Model/);
       assert.equal(panel.iconPath.path, '/tmp/ocga-extension/resources/icon.png');
@@ -686,6 +742,7 @@ test('extension integrates manage commands, model catalog and chat streaming', a
       assert.match(scriptMatch[2], /等待响应/);
       assert.match(scriptMatch[2], /输出中/);
       assert.match(scriptMatch[2], /type: 'setDate'/);
+      assert.match(scriptMatch[2], /type: 'configureCopilotHarness'/);
       assert.match(scriptMatch[2], /RECORDS_PAGE_SIZE = 10/);
       assert.match(scriptMatch[2], /第 ' \+ recordsPage \+ ' \/ ' \+ recordsTotalPages \+ ' 页/);
       assert.match(panel.webview.html, /上一页/);
@@ -740,6 +797,7 @@ test('extension integrates manage commands, model catalog and chat streaming', a
         'quota-reset',
         'quota-error',
         'btn-refresh-quota',
+        'btn-configure-harness',
       ]) {
         assert.ok(
           scriptMatch[2].includes(`getElementById('${id}')`),
@@ -760,6 +818,7 @@ test('extension integrates manage commands, model catalog and chat streaming', a
       assert.equal(initialState.view, 'settings');
       assert.equal(initialState.baseUrl, '');
       assert.equal(initialState.hasApiKey, false);
+      assert.equal(initialState.isRemote, false);
       assert.equal('reasoningEffort' in initialState, false);
       assert.deepEqual(initialState.catalog, { source: 'default', models: [] });
       assert.equal(initialState.usage.today.requests, 0);
@@ -1350,12 +1409,129 @@ test('extension integrates manage commands, model catalog and chat streaming', a
       await pending;
       responseKind = 'simple';
     });
+
+    await t.test('configureCopilotHarness registers the OCGA custom endpoint group', async () => {
+      addedLanguageModelGroups.length = 0;
+      existingLanguageModelGroups.clear();
+      externalCommands.length = 0;
+      infoMessageActions.length = 0;
+      infoMessageChoice = undefined;
+      warningMessageChoice = undefined;
+      settings.delete('chat.agentHost.byokModels.enabled');
+      settings.delete('chat.agentHost.byokModels.directEndpoints.enabled');
+      vscodeMock.env.remoteName = 'ssh-remote';
+      await webviewPanels[0].send({ type: 'refresh' });
+      const remoteState = webviewPanels[0].postedMessages
+        .filter((message: any) => message.type === 'state')
+        .at(-1).state;
+      assert.equal(remoteState.isRemote, true);
+
+      await vscodeMock.commands.executeCommand('ocga.configureCopilotHarness');
+
+      assert.equal(addedLanguageModelGroups.length, 1);
+      const group = addedLanguageModelGroups[0];
+      assert.equal(group.name, 'OCGA');
+      assert.equal(group.vendor, 'customendpoint');
+      assert.equal(group.apiType, 'chat-completions');
+      assert.equal(group.apiKey, 'ocga_manage_key');
+      assert.deepEqual(group.models.map((model: any) => model.id), ['server-model-a']);
+      const endpoint = group.models[0];
+      assert.equal(endpoint.name, 'Server Model A2');
+      assert.equal(endpoint.url, `${baseUrl}/v1/chat/completions`);
+      assert.equal(endpoint.toolCalling, true);
+      assert.equal(endpoint.vision, true);
+      assert.equal(endpoint.thinking, true);
+      assert.equal(endpoint.maxInputTokens, 900_000);
+      assert.equal(endpoint.maxOutputTokens, 100_000);
+      assert.deepEqual(endpoint.supportsReasoningEffort, ['low', 'high', 'max']);
+      assert.equal(endpoint.reasoningEffortFormat, 'chat-completions');
+      assert.equal(settings.get('chat.agentHost.byokModels.enabled'), true);
+      assert.equal(settings.get('chat.agentHost.byokModels.directEndpoints.enabled'), true);
+      const firstMessage = infoMessages[infoMessages.length - 1] ?? '';
+      assert.match(firstMessage, /已添加 1 个 OCGA 模型/);
+      assert.match(
+        firstMessage,
+        /已启用 chat\.agentHost\.byokModels\.enabled、chat\.agentHost\.byokModels\.directEndpoints\.enabled/,
+      );
+      assert.match(firstMessage, /请重新加载窗口/);
+      assert.ok(infoMessageActions[infoMessageActions.length - 1]?.includes('重新加载窗口'));
+
+      infoMessageChoice = '重新加载窗口';
+      await vscodeMock.commands.executeCommand('ocga.configureCopilotHarness');
+      infoMessageChoice = undefined;
+      assert.equal(addedLanguageModelGroups.length, 1);
+      const duplicateMessage = infoMessages[infoMessages.length - 1] ?? '';
+      assert.match(duplicateMessage, /已存在 1 个“OCGA”分组并跳过/);
+      assert.doesNotMatch(duplicateMessage, /已启用/);
+      assert.match(duplicateMessage, /请重新加载窗口/);
+      assert.ok(externalCommands.some((command) => command.id === 'workbench.action.reloadWindow'));
+
+      const beforePanelTrigger = infoMessages.length;
+      await webviewPanels[0].send({ type: 'configureCopilotHarness' });
+      assert.equal(infoMessages.length, beforePanelTrigger + 1);
+      assert.match(infoMessages[infoMessages.length - 1] ?? '', /已存在 1 个“OCGA”分组并跳过/);
+
+      addLanguageModelGroupError = new Error('Vendor customendpoint not found');
+      errorMessageChoice = '复制配置';
+      clipboardText = '';
+      await vscodeMock.commands.executeCommand('ocga.configureCopilotHarness');
+      addLanguageModelGroupError = undefined;
+      errorMessageChoice = undefined;
+      assert.match(errorMessages[errorMessages.length - 1] ?? '', /Vendor customendpoint not found/);
+      assert.match(clipboardText, /"\$\{input:ocgaApiKey\}"/);
+      assert.doesNotMatch(clipboardText, /ocga_manage_key/);
+      assert.ok(clipboardText.includes(`${baseUrl}/v1/chat/completions`));
+      vscodeMock.env.remoteName = undefined;
+    });
+
+    await t.test('configureCopilotHarness only cleans up duplicate custom endpoint config locally', async () => {
+      addedLanguageModelGroups.length = 0;
+      existingLanguageModelGroups.clear();
+      externalCommands.length = 0;
+      warningMessageChoice = undefined;
+      infoMessageChoice = undefined;
+      vscodeMock.env.remoteName = undefined;
+      const modelsPath = path.join(profileDir, 'chatLanguageModels.json');
+      const group = {
+        name: 'OCGA',
+        vendor: 'customendpoint',
+        apiKey: '${input:chat.lm.secret.test}',
+        models: [],
+      };
+      const otherGroup = { name: 'Other', vendor: 'openai', apiKey: 'other-key', models: [] };
+      writeFileSync(modelsPath, JSON.stringify([group, otherGroup], undefined, '\t'), 'utf8');
+
+      await vscodeMock.commands.executeCommand('ocga.configureCopilotHarness');
+      assert.equal(addedLanguageModelGroups.length, 0);
+      assert.match(warningMessages[warningMessages.length - 1] ?? '', /当前为本地环境/);
+      assert.match(warningMessages[warningMessages.length - 1] ?? '', /重复的 OCGA 模型/);
+      assert.deepEqual(JSON.parse(readFileSync(modelsPath, 'utf8')), [group, otherGroup]);
+
+      warningMessageChoice = '移除重复配置';
+      infoMessageChoice = '重新加载窗口';
+      const concurrentGroup = { name: 'Concurrent', vendor: 'openai', apiKey: 'concurrent-key', models: [] };
+      warningMessageHook = () => {
+        writeFileSync(modelsPath, JSON.stringify([group, otherGroup, concurrentGroup], undefined, '\t'), 'utf8');
+      };
+      await vscodeMock.commands.executeCommand('ocga.configureCopilotHarness');
+      warningMessageChoice = undefined;
+      warningMessageHook = undefined;
+      infoMessageChoice = undefined;
+      assert.equal(addedLanguageModelGroups.length, 0);
+      assert.deepEqual(JSON.parse(readFileSync(modelsPath, 'utf8')), [otherGroup, concurrentGroup]);
+      assert.match(infoMessages[infoMessages.length - 1] ?? '', /已移除重复的 Custom Endpoint/);
+      assert.ok(externalCommands.some((command) => command.id === 'workbench.action.reloadWindow'));
+
+      await vscodeMock.commands.executeCommand('ocga.configureCopilotHarness');
+      assert.match(infoMessages[infoMessages.length - 1] ?? '', /无需配置远端 Copilot Harness/);
+      assert.equal(addedLanguageModelGroups.length, 0);
+    });
   } finally {
     for (const subscription of subscriptions) {
       subscription.dispose?.();
     }
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
-    rmSync(storageDir, { recursive: true, force: true });
+    rmSync(profileDir, { recursive: true, force: true });
   }
 });

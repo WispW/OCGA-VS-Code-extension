@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
 import { validateAndNormalizeBaseUrl } from './base-url';
+import { resolveChatLanguageModelsPath } from './copilot-harness';
 
 export const API_KEY_SECRET = 'ocga.apiKey';
 
@@ -35,6 +36,11 @@ export class ConfigManager {
     const value = await this.context.secrets.get(API_KEY_SECRET);
     const trimmed = value?.trim();
     return trimmed ? trimmed : undefined;
+  }
+
+  /** Path of the user-level `chatLanguageModels.json` for the current profile. */
+  getChatLanguageModelsPath(): string {
+    return resolveChatLanguageModelsPath(this.context.globalStorageUri.fsPath);
   }
 
   async setBaseUrl(normalizedBaseUrl: string): Promise<void> {
