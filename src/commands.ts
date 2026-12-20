@@ -1,6 +1,10 @@
 import * as fs from 'node:fs';
 import * as vscode from 'vscode';
-import type { ConfigManager } from './config';
+import {
+  requiresCopilotHarnessConfig,
+  shouldSuggestDisablingHostProxy,
+  type ConfigManager,
+} from './config';
 import {
   buildCopilotFallbackConfig,
   buildCopilotProviderGroups,
@@ -16,6 +20,8 @@ const COPILOT_MANAGE_MODELS_COMMAND = 'workbench.action.chat.manage';
 const COPILOT_OPEN_JSON_COMMAND = 'workbench.action.openLanguageModelsJson';
 const COPILOT_OPEN_SETTINGS_COMMAND = 'workbench.action.openSettings';
 const COPILOT_RELOAD_WINDOW_COMMAND = 'workbench.action.reloadWindow';
+const LOCAL_PROXY_CONFIGURATION_KEY = 'http.useLocalProxyConfiguration';
+const DISABLE_LOCAL_PROXY_ACTION = '关闭本机代理转发';
 const COPILOT_HARNESS_SETTINGS = [
   'chat.agentHost.byokModels.enabled',
   'chat.agentHost.byokModels.directEndpoints.enabled',
@@ -197,7 +203,7 @@ export function registerCommands(
     }),
     vscode.commands.registerCommand('ocga.configureCopilotHarness', async () => {
       try {
-        if (!vscode.env.remoteName) {
+        if (!requiresCopilotHarnessConfig()) {
           await handleLocalCopilotHarness(config);
           return;
         }
@@ -293,9 +299,19 @@ export function registerCommands(
           parts.push('配置已是最新，重新加载窗口后可在 Copilot Harness 的模型选择器中选择 OCGA 模型。');
         }
 
+        const suggestDisableHostProxy = shouldSuggestDisablingHostProxy();
+        if (suggestDisableHostProxy) {
+          parts.push(
+            `当前 WSL / 容器会话会经本机代理转发连接，若会话提示“Could not connect to provider at ${baseUrl}”，请关闭本机代理转发（${LOCAL_PROXY_CONFIGURATION_KEY}）。`,
+          );
+        }
+
         const actions: string[] = [];
         if (added > 0 || enabled.length > 0 || existing > 0) {
           actions.push('重新加载窗口');
+        }
+        if (suggestDisableHostProxy) {
+          actions.push(DISABLE_LOCAL_PROXY_ACTION);
         }
         if (failed.length > 0) {
           actions.push('打开设置');
@@ -307,6 +323,23 @@ export function registerCommands(
         const choice = await vscode.window.showInformationMessage(parts.join(''), ...actions);
         if (choice === '重新加载窗口') {
           await vscode.commands.executeCommand(COPILOT_RELOAD_WINDOW_COMMAND);
+        } else if (choice === DISABLE_LOCAL_PROXY_ACTION) {
+          try {
+            await vscode.workspace
+              .getConfiguration()
+              .update(LOCAL_PROXY_CONFIGURATION_KEY, false, vscode.ConfigurationTarget.Global);
+            const reloadChoice = await vscode.window.showInformationMessage(
+              `已关闭本机代理转发（${LOCAL_PROXY_CONFIGURATION_KEY}），请重新加载窗口后重试会话。`,
+              '重新加载窗口',
+            );
+            if (reloadChoice === '重新加载窗口') {
+              await vscode.commands.executeCommand(COPILOT_RELOAD_WINDOW_COMMAND);
+            }
+          } catch (error) {
+            void vscode.window.showErrorMessage(
+              `关闭本机代理转发失败：${errorToMessage(error)}。请在设置中搜索 ${LOCAL_PROXY_CONFIGURATION_KEY} 并设为 false。`,
+            );
+          }
         } else if (choice === '打开设置') {
           await vscode.commands.executeCommand(COPILOT_OPEN_SETTINGS_COMMAND, 'chat.agentHost.byokModels');
         } else if (choice === '打开模型管理') {

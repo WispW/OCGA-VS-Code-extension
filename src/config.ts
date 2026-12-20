@@ -1,8 +1,36 @@
 import * as vscode from 'vscode';
 import { validateAndNormalizeBaseUrl } from './base-url';
-import { resolveChatLanguageModelsPath } from './copilot-harness';
+import {
+  isHostProxyForwardedRemote,
+  requiresCopilotHarness,
+  resolveChatLanguageModelsPath,
+} from './copilot-harness';
 
 export const API_KEY_SECRET = 'ocga.apiKey';
+
+/**
+ * Whether the current window needs the remote Copilot Harness configuration.
+ * The Agents window is a local window (`vscode.env.remoteName` is undefined), so
+ * it is detected through `vscode.workspace.isAgentManaged` (agent-managed workspace).
+ */
+export function requiresCopilotHarnessConfig(): boolean {
+  return requiresCopilotHarness(vscode.env.remoteName, vscode.workspace.isAgentManaged === true);
+}
+
+/**
+ * Whether this window talks to a WSL / container remote while the local proxy
+ * configuration is still enabled. VS Code 1.151 then forwards the local system
+ * proxy (often a loopback port) to the remote agent host, which cannot reach it.
+ */
+export function shouldSuggestDisablingHostProxy(): boolean {
+  if (vscode.workspace.getConfiguration().get<boolean>('http.useLocalProxyConfiguration') === false) {
+    return false;
+  }
+  const remoteAuthorities = (vscode.workspace.workspaceFolders ?? [])
+    .filter((folder) => folder.uri.scheme === 'vscode-remote')
+    .map((folder) => folder.uri.authority);
+  return isHostProxyForwardedRemote(vscode.env.remoteName, remoteAuthorities);
+}
 
 export interface OcgaSettings {
   readonly rawBaseUrl: string;
