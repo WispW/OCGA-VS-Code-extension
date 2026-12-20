@@ -2,7 +2,7 @@
   "name": "ocga",
   "displayName": "OCGA",
   "description": "Connect VS Code chat to your own OCGA deployment with a BYOK API key.",
-  "version": "2027.1.2",
+  "version": "2027.1.3",
   "publisher": "WispW",
   "private": true,
   "license": "Apache-2.0",
@@ -48,6 +48,11 @@
       {
         "command": "ocga.updateModels",
         "title": "更新模型列表",
+        "category": "OCGA"
+      },
+      {
+        "command": "ocga.configureCopilotHarness",
+        "title": "配置远端 Copilot Harness",
         "category": "OCGA"
       }
     ],

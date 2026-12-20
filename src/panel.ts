@@ -27,6 +27,8 @@ export interface ConfigPanelState {
   readonly baseUrl: string;
   readonly baseUrlError?: string;
   readonly hasApiKey: boolean;
+  /** Whether the extension host is in a remote environment (Remote-SSH / WSL / Dev Containers). */
+  readonly isRemote: boolean;
   readonly catalog: {
     readonly source: 'cache' | 'default';
     readonly fetchedAt?: number;
@@ -163,6 +165,7 @@ export class ConfigPanel implements vscode.Disposable {
       baseUrl,
       ...(settings.baseUrlError ? { baseUrlError: settings.baseUrlError } : {}),
       hasApiKey,
+      isRemote: Boolean(vscode.env.remoteName),
       catalog: {
         source: snapshot.source,
         ...(snapshot.fetchedAt !== undefined ? { fetchedAt: snapshot.fetchedAt } : {}),
@@ -215,6 +218,9 @@ export class ConfigPanel implements vscode.Disposable {
           break;
         case 'updateModels':
           await this.handleFormAction('updateModels', message.form);
+          break;
+        case 'configureCopilotHarness':
+          await vscode.commands.executeCommand('ocga.configureCopilotHarness');
           break;
         case 'clearApiKey':
           await this.clearApiKey();
@@ -954,7 +960,7 @@ function renderConfigPanelHtml(webview: vscode.Webview): string {
           <div class="card-head">
             <div>
               <h2>请求记录</h2>
-              <p class="muted">逐条记录本机请求（流式进行中实时更新）；今日汇总仅计入成功响应，~ 表示本地估算。</p>
+              <p class="muted">逐条记录本机请求（流式进行中实时更新）；今日汇总仅计入成功响应，~ 表示本地估算。远端 Copilot Harness（Custom Endpoint）的调用由 VS Code 直连 OCGA，不计入本机记录；其用量可在“刷新余量”后反映在 Key 已用 Token 中。</p>
             </div>
           </div>
           <div id="day-bar" class="day-bar"></div>
@@ -1042,6 +1048,22 @@ function renderConfigPanelHtml(webview: vscode.Webview): string {
       <div id="models" class="models"></div>
       <p id="models-empty" class="empty" hidden>配置服务地址与 API Key 后，更新模型列表会显示可用模型。</p>
     </section>
+
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <h2>远端 Copilot Harness</h2>
+          <p class="muted">在 Remote-SSH / WSL / Dev Containers 的 Copilot Harness 中使用 OCGA 模型（Custom Endpoint）。</p>
+        </div>
+      </div>
+      <div id="harness-remote" hidden>
+        <p class="hint section-note">将当前模型写入 VS Code 的 Custom Endpoint 配置，并启用 <code>chat.agentHost.byokModels.directEndpoints.enabled</code>。API Key 由 VS Code 安全存储；完成后需重新加载窗口。</p>
+        <div class="actions">
+          <button id="btn-configure-harness" type="button" class="btn secondary">配置远端 Copilot Harness</button>
+        </div>
+      </div>
+      <p id="harness-local" class="hint section-note">当前为本地环境：OCGA 扩展已直接提供模型，无需配置 Custom Endpoint。</p>
+    </section>
     </section>
   </main>
 
@@ -1101,6 +1123,9 @@ function renderConfigPanelHtml(webview: vscode.Webview): string {
       const updateBtn = document.getElementById('btn-update');
       const clearKeyBtn = document.getElementById('btn-clear-key');
       const clearUrlBtn = document.getElementById('btn-clear-url');
+      const configureHarnessBtn = document.getElementById('btn-configure-harness');
+      const harnessRemote = document.getElementById('harness-remote');
+      const harnessLocal = document.getElementById('harness-local');
       const actionButtons = [saveBtn, testBtn, updateBtn, clearKeyBtn, clearUrlBtn];
 
       let baseDirty = false;
@@ -1127,6 +1152,9 @@ function renderConfigPanelHtml(webview: vscode.Webview): string {
       updateBtn.addEventListener('click', function () { submitForm('updateModels'); });
       clearKeyBtn.addEventListener('click', function () { startClear('clearApiKey'); });
       clearUrlBtn.addEventListener('click', function () { startClear('clearBaseUrl'); });
+      configureHarnessBtn.addEventListener('click', function () {
+        vscode.postMessage({ type: 'configureCopilotHarness' });
+      });
       openSettingsBtn.addEventListener('click', function () {
         vscode.postMessage({ type: 'setView', view: 'settings' });
       });
@@ -1849,6 +1877,8 @@ function renderConfigPanelHtml(webview: vscode.Webview): string {
         }
         lastState = state;
         switchView(state.view === 'settings' ? 'settings' : 'stats');
+        harnessRemote.hidden = !state.isRemote;
+        harnessLocal.hidden = Boolean(state.isRemote);
         const configured = Boolean(state.baseUrl) && !state.baseUrlError && state.hasApiKey;
 
         if (!baseDirty || actionInFlight) {
