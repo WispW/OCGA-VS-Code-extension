@@ -154,6 +154,7 @@ let clipboardText = '';
 let addLanguageModelGroupError: Error | undefined;
 let errorMessageChoice: string | undefined;
 let warningMessageChoice: string | undefined;
+let warningMessageHook: (() => void) | undefined;
 let infoMessageChoice: string | undefined;
 const infoMessages: string[] = [];
 const infoMessageActions: string[][] = [];
@@ -243,6 +244,7 @@ const vscodeMock = {
     },
     showWarningMessage: async (...args: unknown[]) => {
       warningMessages.push(String(args[0]));
+      warningMessageHook?.();
       return warningMessageChoice;
     },
     showErrorMessage: async (...args: unknown[]) => {
@@ -1507,11 +1509,16 @@ test('extension integrates manage commands, model catalog and chat streaming', a
 
       warningMessageChoice = '移除重复配置';
       infoMessageChoice = '重新加载窗口';
+      const concurrentGroup = { name: 'Concurrent', vendor: 'openai', apiKey: 'concurrent-key', models: [] };
+      warningMessageHook = () => {
+        writeFileSync(modelsPath, JSON.stringify([group, otherGroup, concurrentGroup], undefined, '\t'), 'utf8');
+      };
       await vscodeMock.commands.executeCommand('ocga.configureCopilotHarness');
       warningMessageChoice = undefined;
+      warningMessageHook = undefined;
       infoMessageChoice = undefined;
       assert.equal(addedLanguageModelGroups.length, 0);
-      assert.deepEqual(JSON.parse(readFileSync(modelsPath, 'utf8')), [otherGroup]);
+      assert.deepEqual(JSON.parse(readFileSync(modelsPath, 'utf8')), [otherGroup, concurrentGroup]);
       assert.match(infoMessages[infoMessages.length - 1] ?? '', /已移除重复的 Custom Endpoint/);
       assert.ok(externalCommands.some((command) => command.id === 'workbench.action.reloadWindow'));
 

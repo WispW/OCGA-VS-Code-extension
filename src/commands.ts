@@ -59,7 +59,7 @@ async function copyCopilotFallbackConfig(
   const json = JSON.stringify(buildCopilotFallbackConfig(baseUrl, models), null, 2);
   await vscode.env.clipboard.writeText(json);
   void vscode.window.showInformationMessage(
-    '已复制 Copilot 自定义端点配置。请粘贴到 chatLanguageModels.json，并将 apiKey 的 ${input:ocgaApiKey} 替换为您的 OCGA API Key（或按 VS Code 提示输入）。',
+    '已复制 Copilot 自定义端点配置。请粘贴到 chatLanguageModels.json，保留 apiKey 的 ${input:ocgaApiKey} 由 VS Code 安全提示输入，或通过“Chat: Manage Language Models”为该分组录入 API Key；不要把明文 API Key 写入 JSON。',
   );
 }
 
@@ -119,8 +119,13 @@ async function handleLocalCopilotHarness(config: ConfigManager): Promise<void> {
   }
 
   try {
-    const filtered = parsed.entries.filter((entry) => !isOcgaCustomEndpointGroup(entry));
-    const tempPath = `${filePath}.tmp`;
+    // Re-read after the modal prompt so edits made elsewhere while it was open are preserved.
+    const latest = readChatLanguageModels(filePath);
+    if (latest.entries === undefined) {
+      throw new Error(`无法重新读取 chatLanguageModels.json：${latest.error}`);
+    }
+    const filtered = latest.entries.filter((entry) => !isOcgaCustomEndpointGroup(entry));
+    const tempPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
     fs.writeFileSync(tempPath, `${JSON.stringify(filtered, undefined, '\t')}\n`, 'utf8');
     fs.renameSync(tempPath, filePath);
   } catch (error) {

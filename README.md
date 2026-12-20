@@ -34,7 +34,7 @@ OCGA 是**信息技术探索者社**内部使用的 VS Code 模型提供商扩�
    - API Key 交给 VS Code 安全存储，`chatLanguageModels.json` 只保存引用，不写入明文 Key；
    - 自动将 `chat.agentHost.byokModels.enabled` 与 `chat.agentHost.byokModels.directEndpoints.enabled` 设为 `true`（需要 VS Code 1.151+，当前稳定版 1.151.1 已支持）。
 3. 点击提示中的“重新加载窗口”（或手动重载窗口），使远端 agent host 注册新的 BYOK 模型来源。
-4. 在 Copilot Harness 的模型选择器中选择 `OCGA` 模型。若自动写入失败，命令会提供“复制配置”回退，可粘贴到 `chatLanguageModels.json` 并填写 API Key；也可以运行 `Chat: Manage Language Models` 手动维护。
+4. 在 Copilot Harness 的模型选择器中选择 `OCGA` 模型。若自动写入失败，命令会提供“复制配置”回退，可粘贴到 `chatLanguageModels.json`，保留 `apiKey` 的 `${input:ocgaApiKey}` 由 VS Code 安全提示输入，或通过 `Chat: Manage Language Models` 为该分组录入 API Key（不要把明文 API Key 写入 JSON）；也可以运行 `Chat: Manage Language Models` 手动维护。
 
 注意事项：
 
