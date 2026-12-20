@@ -1308,6 +1308,48 @@ test('extension integrates manage commands, model catalog and chat streaming', a
       assert.equal(progress.parts.length, 2);
       responseKind = 'simple';
     });
+
+    await t.test('live prompt estimate reuses previous actual prompt tokens as baseline', async () => {
+      const panel = webviewPanels[0];
+      const model = (await provider.provideLanguageModelChatInformation({ silent: true }, createToken()))[0];
+      const tool = {
+        name: 'read_file',
+        description: 'Read a file',
+        inputSchema: { type: 'object', properties: { path: { type: 'string' } } },
+      };
+      const messages = [{ role: 1, content: [{ value: 'baseline seed question' }] }];
+
+      responseKind = 'tool';
+      await provider.provideLanguageModelChatResponse(
+        model,
+        messages,
+        { tools: [tool], toolMode: 1 },
+        createProgress(),
+        createToken(),
+      );
+
+      responseKind = 'slow';
+      releaseSlowStream = undefined;
+      const pending = provider.provideLanguageModelChatResponse(
+        model,
+        messages,
+        { tools: [tool], toolMode: 1 },
+        createProgress(),
+        createToken(),
+      );
+      await waitFor(() => typeof releaseSlowStream === 'function', 'baseline response to start streaming');
+      await panel.send({ type: 'refresh' });
+      const state = panel.postedMessages
+        .filter((message: any) => message.type === 'state')
+        .at(-1).state;
+      const liveRecord = state.usage.records[0];
+      assert.equal(liveRecord.status, 'streaming');
+      assert.equal(liveRecord.promptTokens, 100);
+
+      releaseSlow();
+      await pending;
+      responseKind = 'simple';
+    });
   } finally {
     for (const subscription of subscriptions) {
       subscription.dispose?.();

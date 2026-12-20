@@ -1,3 +1,4 @@
+import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { registerCommands } from './commands';
 import { API_KEY_SECRET, ConfigManager } from './config';
@@ -6,9 +7,11 @@ import { OcgaClient } from './ocga/client';
 import { ConfigPanel } from './panel';
 import { OcgaChatModelProvider, PROVIDER_VENDOR } from './provider';
 import { OcgaStatusBar } from './status-bar';
+import { configureTokenizerRanks } from './token-count';
 import { UsageService } from './usage-service';
 
 export function activate(context: vscode.ExtensionContext): void {
+  configureTokenizerRanks(path.join(context.extensionUri.fsPath, 'resources', 'o200k_base.tiktoken'));
   const version =
     typeof context.extension.packageJSON.version === 'string' ? context.extension.packageJSON.version : '0.0.0';
   const config = new ConfigManager(context);

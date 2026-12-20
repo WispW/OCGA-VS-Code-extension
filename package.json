@@ -2,7 +2,7 @@
   "name": "ocga",
   "displayName": "OCGA",
   "description": "Connect VS Code chat to your own OCGA deployment with a BYOK API key.",
-  "version": "2027.1.1",
+  "version": "2027.1.2",
   "publisher": "WispW",
   "private": true,
   "license": "Apache-2.0",
@@ -80,5 +80,8 @@
     "esbuild": "^0.28.2",
     "tsx": "^4.23.16",
     "typescript": "^7.0.2"
+  },
+  "dependencies": {
+    "@microsoft/tiktokenizer": "^1.0.10"
   }
 }

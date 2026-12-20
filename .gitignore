@@ -4,3 +4,4 @@ vsix/
 *.vsix
 *.log
 .DS_Store
+AGENTS.md
